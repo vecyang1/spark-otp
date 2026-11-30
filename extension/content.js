@@ -3141,6 +3141,9 @@
         }
       } catch (e) {}
     }
+    // A page-origin request to 127.0.0.1 triggers Chrome's Local Network Access prompt on every
+    // public site, so only a page that is itself local may fall back to fetching the daemon directly.
+    if (!isLocalPage()) return { ok: false, data: null };
     let res = null;
     try {
       res = await bounded(fetch(url, { cache: "no-store" }));
@@ -3623,7 +3626,7 @@
       if (eventSource) {
         eventSource.close();
       }
-      eventSource = new EventSource(streamUrl);
+      eventSource = openDaemonStream(streamUrl);
 
       eventSource.addEventListener("otp", (e) => {
         try {
@@ -3686,6 +3689,40 @@
     }
     // Also trigger immediate one-shot poll via background service worker proxy (immune to HTTPS -> loopback PNA)
     pollOnce(domain);
+  }
+
+  function isLocalPage() {
+    const h = (typeof location !== "undefined" && location.hostname) || "";
+    return h === "127.0.0.1" || h === "localhost";
+  }
+
+  // EventSource-shaped stream relayed by the background service worker (see background.js), so the
+  // page never opens a connection to 127.0.0.1 itself. Same surface the caller already uses:
+  // addEventListener(type, fn), onerror, close().
+  function openDaemonStream(url) {
+    const canRelay = typeof chrome !== "undefined" && chrome.runtime && typeof chrome.runtime.connect === "function";
+    if (!canRelay) {
+      if (isLocalPage() && typeof EventSource === "function") return new EventSource(url);
+      throw new Error("spark-otp: no stream relay on this page");
+    }
+    const listeners = {};
+    const stream = {
+      onerror: null,
+      addEventListener(type, fn) { (listeners[type] = listeners[type] || []).push(fn); },
+      close() { closed = true; try { port.disconnect(); } catch (e) {} }
+    };
+    let closed = false;
+    const port = chrome.runtime.connect({ name: "spark-otp-stream" });
+    port.onMessage.addListener((msg) => {
+      if (closed || !msg) return;
+      if (msg.type === "event") (listeners[msg.event] || []).forEach((fn) => fn({ data: msg.data }));
+      else if (msg.type === "error" && typeof stream.onerror === "function") stream.onerror(msg);
+    });
+    port.onDisconnect.addListener(() => {
+      if (!closed && typeof stream.onerror === "function") stream.onerror({ reason: "disconnected" });
+    });
+    port.postMessage({ url });
+    return stream;
   }
 
   function stopListening() {
