@@ -175,6 +175,79 @@ class TestAppleMailFastPath(unittest.TestCase):
         res_stale = client.get_latest_otp(domain="github.com", since_time=now_ts - 10)
         self.assertIsNone(res_stale)
 
+    def test_emlx_html_with_style_preserves_newlines_and_masked_account(self):
+        """
+        Apple Mail `.emlx` HTML bodies with leading `<style>` blocks (e.g. Fiverr MFA) must drop CSS,
+        preserve block-level newlines via `_strip_html_body`, and support masked strict_account matching.
+        """
+        now_ts = time.time()
+        mail_data_dir = self.tmp_path / "V10" / "MailData"
+        mail_data_dir.mkdir(parents=True, exist_ok=True)
+        db_path = mail_data_dir / "Envelope Index"
+        self._init_mock_envelope_index(db_path)
+
+        with sqlite3.connect(db_path) as conn:
+            cur = conn.cursor()
+            cur.execute("INSERT INTO mailboxes VALUES (1, 'imap://UUID-FIVERR/INBOX')")
+            cur.execute("INSERT INTO addresses VALUES (1, 'noreply@e.fiverr.com', 'Fiverr')")
+            cur.execute("INSERT INTO addresses VALUES (2, '123xxxxxxh@gmail.com', 'User')")
+            cur.execute("INSERT INTO subjects VALUES (1, \"Here's Your Fiverr Verification Code\")")
+            # Intentionally truncated summary without the code so `.emlx` fallback MUST run
+            cur.execute("INSERT INTO summaries VALUES (1, 'Use This Code To Log In Hi sampleuser, You requested access...')")
+            cur.execute("INSERT INTO messages VALUES (404, 1, 1, 1, 1, ?, 0)", (now_ts,))
+            cur.execute("INSERT INTO recipients VALUES (1, 404, 2, 0)")
+            conn.commit()
+
+        # Write realistic HTML-only .emlx with heavy <style> block
+        msg_dir = self.tmp_path / "V10" / "UUID-FIVERR" / "INBOX.mbox" / "Data" / "4" / "Messages"
+        msg_dir.mkdir(parents=True, exist_ok=True)
+        emlx_content = (
+            "1024\n"
+            "From: Fiverr <noreply@e.fiverr.com>\n"
+            "To: 123xxxxxxh@gmail.com\n"
+            "Subject: Here's Your Fiverr Verification Code\n"
+            "Content-Type: text/html; charset=utf-8\n\n"
+            "<html><head><style>"
+            ".ReadMsgBody { width: 100%; background-color: #ffffff; } "
+            "body { color: #333333; font-size: 14px; }"
+            "</style></head><body>"
+            "<table><tr><td>Use This Code To Log In</td></tr>"
+            "<tr><td>Hi sampleuser,</td></tr>"
+            "<tr><td>Use this code to log in:</td></tr>"
+            "<tr><td><strong>774192</strong></td></tr>"
+            "<tr><td>Device: Chrome 156, Mac OS X</td></tr></table>"
+            "</body></html>\n"
+        )
+        (msg_dir / "404.emlx").write_text(emlx_content, encoding="utf-8")
+
+        client = SparkClient(spark_bin="disabled", sqlite_path="disabled", apple_mail_path=str(db_path))
+        emlx_text = client._find_emlx_for_message(db_path, 404)
+        self.assertIsNotNone(emlx_text)
+        self.assertNotIn(".ReadMsgBody", emlx_text, "CSS <style> rules must be stripped from .emlx HTML")
+        self.assertIn("\n774192\n", emlx_text, "Block-level newlines must be preserved in .emlx HTML")
+
+        # Matching masked account with strict_account=True succeeds
+        res = client._get_otp_from_apple_mail(
+            domain="fiverr.com",
+            max_age=600,
+            account="1**********@g****.c**",
+            current_time=datetime.now(),
+            strict_account=True,
+        )
+        self.assertIsNotNone(res)
+        self.assertEqual(res.code, "774192")
+        self.assertEqual(res.message_id, "404")
+
+        # Mismatched masked account with strict_account=True is rejected
+        res_bad = client._get_otp_from_apple_mail(
+            domain="fiverr.com",
+            max_age=600,
+            account="9**********@g****.c**",
+            current_time=datetime.now(),
+            strict_account=True,
+        )
+        self.assertIsNone(res_bad)
+
 
 if __name__ == "__main__":
     unittest.main()

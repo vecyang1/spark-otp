@@ -572,13 +572,15 @@
     const state = getAuthState(d);
     const sinceMs = getRaceGuardSinceMs(d);
     const iso = (ms) => (Number(ms) > 0 ? new Date(Number(ms)).toISOString() : null);
-    const email = typeof findEmailOnPage === "function" ? (findEmailOnPage() || null) : null;
+    const email = typeof resolveDetectedPageEmail === "function"
+      ? (resolveDetectedPageEmail(d) || null)
+      : ((typeof findEmailOnPage === "function" ? (findEmailOnPage() || null) : null) || getStorageItem("spark_otp_last_email_" + d) || null);
     const resendCount = Number(state.resendCount) || 0;
     const lastResendAt = Number(state.lastResendAt) || 0;
     const cooldownRemainingMs = lastResendAt > 0 ? Math.max(0, RACE_RESEND_COOLDOWN_MS - (Date.now() - lastResendAt)) : 0;
     return {
       domain: d,
-      email: email || getStorageItem("spark_otp_last_email_" + d) || null,
+      email: email || null,
       login_request_at: Number(state.loginRequestAt) || 0,
       login_request_at_iso: iso(state.loginRequestAt),
       login_request_source: state.loginRequestSource || null,
@@ -720,17 +722,73 @@
   // === Resend honesty (F-OTP-1): fill the email step before clicking, and never
   // claim "re-sent" without a confirmation window. All decisions are pure/injectable-clock
   // so they can be tested without sleeping. ===
+  function maskedSegmentMatches(value, maskedPattern, disallowChar) {
+    if (!value || !maskedPattern) return false;
+    if (!maskedPattern.includes("*")) return value === maskedPattern;
+    const parts = maskedPattern.split(/\*+/);
+    const nonStarLen = parts.reduce((acc, p) => acc + p.length, 0);
+    // Require at least one masked char when only a single literal anchor char is visible
+    if (nonStarLen <= 1 && value.length <= nonStarLen) return false;
+    const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const wildcard = `[^${esc(disallowChar)}]*`;
+    const regex = new RegExp("^" + parts.map(esc).join(wildcard) + "$");
+    return regex.test(value);
+  }
+
+  function maskedEmailMatches(unmaskedEmail, maskedEmail) {
+    if (!unmaskedEmail || !maskedEmail) return false;
+    const u = String(unmaskedEmail).trim().toLowerCase();
+    const m = String(maskedEmail).trim().toLowerCase().replace(/[•●∗]/g, "*");
+    if (!u.includes("@") || !m.includes("@") || u.includes("*")) return false;
+    const uAt = u.lastIndexOf("@");
+    const mAt = m.lastIndexOf("@");
+    const uLocal = u.slice(0, uAt);
+    const uDomain = u.slice(uAt + 1);
+    const mLocal = m.slice(0, mAt);
+    const mDomain = m.slice(mAt + 1);
+    if (!uLocal || !uDomain || !mLocal || !mDomain) return false;
+    if (!/[a-z0-9]/.test(mLocal) || !/[a-z0-9]/.test(mDomain)) return false;
+    if (!maskedSegmentMatches(uLocal, mLocal, "@")) return false;
+    const uLabels = uDomain.split(".").filter(Boolean);
+    const mLabels = mDomain.split(".").filter(Boolean);
+    if (mLabels.length < 2 || uLabels.length !== mLabels.length) return false;
+    return mLabels.every((ml, idx) => maskedSegmentMatches(uLabels[idx], ml, "."));
+  }
+
+  function resolveDetectedPageEmail(domain) {
+    const d = domain || detectTargetDomain();
+    let pageEmail = "";
+    try {
+      pageEmail = (typeof findEmailOnPage === "function" && findEmailOnPage()) || "";
+    } catch (e) {}
+    const remembered = d ? (getStorageItem("spark_otp_last_email_" + d) || "") : "";
+    if (pageEmail) {
+      if (pageEmail.includes("*")) {
+        // Prefer exact unmasked sessionStorage email ONLY when it matches the current page's masked email;
+        // if the user switched accounts on the same domain, prefer the current page's masked email.
+        if (remembered && maskedEmailMatches(remembered, pageEmail)) {
+          return String(remembered);
+        }
+        return pageEmail;
+      }
+      return pageEmail;
+    }
+    return remembered ? String(remembered) : "";
+  }
+
   function resolveResendEmail(domain, extras) {
     const d = domain || detectTargetDomain();
     let found = "";
     try {
       found = (typeof findEmailOnPage === "function" && findEmailOnPage()) || "";
     } catch (e) {}
-    if (found) return found;
+    if (found && !found.includes("*")) return found;
     const remembered = d ? getStorageItem("spark_otp_last_email_" + d) : null;
-    if (remembered) return String(remembered);
+    if (remembered && (!found || maskedEmailMatches(remembered, found))) return String(remembered);
     for (const candidate of (extras || [])) {
-      if (candidate && typeof candidate === "string" && candidate.includes("@")) return candidate;
+      if (candidate && typeof candidate === "string" && candidate.includes("@") && !candidate.includes("*")) {
+        if (!found || maskedEmailMatches(candidate, found)) return candidate;
+      }
     }
     return "";
   }
@@ -1104,6 +1162,8 @@
     let q = `domain=${encodeURIComponent(domain)}`;
     let safeAccount = account ? String(account).trim() : "";
     if (safeAccount && safeAccount.includes("@")) {
+      // Normalize bullet/asterisk masking characters used by MFA pages (e.g. `1••••@g••••.c••`)
+      safeAccount = safeAccount.replace(/[•●∗]/g, "*");
       // Defensive TLD-boundary sanitization against glued DOM text (e.g. 'user@example.org' + 'Verification')
       const atIdx = safeAccount.lastIndexOf("@");
       const local = safeAccount.slice(0, atIdx).replace(/^[<(\['"]+/, "");
@@ -1114,14 +1174,22 @@
         while (labels.length >= 3) {
           const prev = labels[labels.length - 2];
           const last = labels[labels.length - 1];
-          if (commonTlds.has(prev.toLowerCase()) && /^[a-z]+$/.test(prev) && /^[A-Z]/.test(last)) {
+          if ((commonTlds.has(prev.toLowerCase()) || prev.includes("*")) && /^[a-z*]+$/.test(prev) && /^[A-Z]/.test(last)) {
             labels.pop();
           } else {
             break;
           }
         }
         let tld = labels[labels.length - 1];
-        if (!/^xn--/i.test(tld)) {
+        if (tld.includes("*")) {
+          // Preserve `*` wildcards in masked TLDs (e.g. `c**`), stripping only non-email noise or glued UI suffixes
+          tld = tld.replace(/[^a-zA-Z*]+.*$/, "");
+          const maskedGlue = tld.match(/^([a-zA-Z]*\*+)([A-Z][a-zA-Z]*)$/);
+          if (maskedGlue && /^(?:verification|verify|code|enter|check|inbox|didn|resend|submit|continue|login|signin|signup|back|next|please|confirm|passcode|otp|token|expires|valid|security|auth|account|email|click|step|your|sent)/i.test(maskedGlue[2])) {
+            tld = maskedGlue[1];
+          }
+          labels[labels.length - 1] = tld;
+        } else if (!/^xn--/i.test(tld)) {
           const alphaPrefix = tld.match(/^([a-zA-Z]{2,})(?=[^a-zA-Z])/);
           if (alphaPrefix) tld = alphaPrefix[1];
           const camelGlue = tld.match(/^([a-z]{2,10}|[A-Z][a-z]{1,9})([A-Z][a-zA-Z]*)$/);
@@ -1511,9 +1579,9 @@
 
     const hasExplicitEmailContext = isCloudflareAccess
       || /(?:email[-_ ]*(?:verification[-_ ]*|auth(?:entication)?[-_ ]*|login[-_ ]*|security[-_ ]*)?(?:code|otp|pin|token|passcode)|code[-_ ]*sent[-_ ]*to[-_ ]*email|邮箱验证码|邮件验证码|邮箱校验码|邮件校验码|メールアドレス認証)/i.test(combined)
-      || /(?:check\s+your\s+email|sent\s+(?:it\s+|a\s+code\s+)?to\s+your\s+email|we\s+(?:just\s+|have\s+)?emailed\s+you|email\s+with\s+a\s+(?:verification\s+|authentication\s+|security\s+|login\s+)?code|enter\s+the\s+code\s+sent\s+to\s+your\s+email|发送(?:至|到).*?邮箱|已向.*?邮箱.*?发送|邮箱中的验证码|查收.*?邮件|查收.*?邮箱|メール(?:アドレス)?に.*?送信|メールに記載された)/i.test(containerPrimaryText)
-      || /(?:sent\s+(?:a\s+)?(?:\d+[- ]*(?:digit|char(?:acter)?|letter)\s+)?(?:verification\s+|authentication\s+|security\s+|login\s+|device\s+|auth\s+|one[-_ ]*time\s+)?(?:code|passcode|pin|otp|email)\s+to|(?:verification|authentication|security|confirmation)\s+code\s+sent\s+to|已(?:将.*?验证码)?发送(?:至|到)|已向)\s*:?\s*[^\s,;:]{1,64}@[^\s,;:]{1,64}/i.test(containerPrimaryText)
-      || (!hasPhoneOrSmsSignalInContext && /enter\s+the\s+(?:authentication|verification|security|login|confirmation)\s+code\s+you\s+have\s+received/i.test(containerPrimaryText));
+      || /(?:check\s+your\s+email(?:\s+inbox)?|sent\s+(?:it\s+|a\s+code\s+|the\s+code\s+)?to\s+your\s+email|we\s+(?:just\s+|have\s+)?emailed\s+(?:you|(?:the\s+|a\s+|your\s+)?(?:\d+[- ]*(?:digit|char(?:acter)?|letter)\s+)?(?:verification\s+|authentication\s+|security\s+|login\s+|one[-_ ]*time\s+)?(?:code|passcode|pin|otp)(?:\s+to)?)|email\s+with\s+a\s+(?:verification\s+|authentication\s+|security\s+|login\s+)?code|enter\s+the\s+code\s+(?:sent|emailed)\s+to\s+your\s+email|发送(?:至|到).*?邮箱|已向.*?邮箱.*?发送|邮箱中的验证码|查收.*?邮件|查收.*?邮箱|メール(?:アドレス)?に.*?送信|メールに記載された)/i.test(containerPrimaryText)
+      || /(?:(?:sent|emailed)\s+(?:the\s+|a\s+|your\s+)?(?:\d+[- ]*(?:digit|char(?:acter)?|letter)\s+)?(?:verification\s+|authentication\s+|security\s+|login\s+|device\s+|auth\s+|one[-_ ]*time\s+)?(?:code|passcode|pin|otp|email)\s+to|(?:verification|authentication|security|confirmation)\s+code\s+(?:sent|emailed)\s+to|已(?:将.*?验证码)?发送(?:至|到)|已向)\s*:?\s*[^\s,;:]{1,64}@[^\s,;:]{1,64}/i.test(containerPrimaryText)
+      || (!hasPhoneOrSmsSignalInContext && /(?:check\s+your\s+inbox|enter\s+the\s+(?:authentication|verification|security|login|confirmation)\s+code\s+you\s+have\s+received)/i.test(containerPrimaryText));
 
     // =========================================================================
     // PRIORITY GATE A: Credit / Debit Card & Payment Checkout Disqualification
@@ -1819,7 +1887,7 @@
       } catch (e) {}
 
       const textSample = `${name} ${id} ${placeholder} ${aria} ${title} ${className} ${labelText}`;
-      if (/(?:verification|verify|two[-_ ]*factor|twofa|2fa|totp|otp|passcode|one[-_ ]*time|6-digit|4-digit|8-digit|6-char(?:acter)?|6-letter|4-char(?:acter)?|8-char(?:acter)?|alphanumeric[-_ ]*code|email[-_ ]*code|security[-_ ]*code|auth(?:entication)?[-_ ]*code|confirm(?:ation)?[-_ ]*code|login[-_ ]*code|device[-_ ]*code|code[-_ ]*input|pin[-_ ]*input|otp[-_ ]*input|codeinput|验证码|校验码|动态码|安全码|驗證碼|校驗碼|動態碼|安全碼|ワンタイム|認証コード|確認コード|セキュリティコード|인증번호|인증코드|확인코드|보안코드|código|codigo|verificación|verificacion|seguridad|confirmación|vérification|sécurité|verifizierung|bestätigung|sicherheit|einmalpasswort|подтверждения|верификации|безопасности|mã\s*xác\s*thực|mã\s*otp|รหัส\s*otp|รหัสยืนยัน|kode\s*verifikasi|رمز\s*التحقق|सत्यापन)/i.test(textSample) || /(?:sent\s*to\s*(?:your\s*)?(?:email|device)|check\s*your\s*(?:email|inbox)|enter\s*the\s*(?:authentication|verification|security|login)\s*code\s*you\s*have\s*received|보낸|전송|enviado|envoyé|gesendet|отправлен)/i.test(textSample)) {
+      if (/(?:verification|verify|two[-_ ]*factor|twofa|2fa|\bmfa\b|totp|otp|passcode|one[-_ ]*time|6-digit|4-digit|8-digit|6-char(?:acter)?|6-letter|4-char(?:acter)?|8-char(?:acter)?|alphanumeric[-_ ]*code|email[-_ ]*code|security[-_ ]*code|auth(?:entication)?[-_ ]*code|confirm(?:ation)?[-_ ]*code|login[-_ ]*code|device[-_ ]*code|code[-_ ]*input|pin[-_ ]*input|otp[-_ ]*input|codeinput|验证码|校验码|动态码|安全码|驗證碼|校驗碼|動態碼|安全碼|ワンタイム|認証コード|確認コード|セキュリティコード|인증번호|인증코드|확인코드|보안코드|código|codigo|verificación|verificacion|seguridad|confirmación|vérification|sécurité|verifizierung|bestätigung|sicherheit|einmalpasswort|подтверждения|верификации|безопасности|mã\s*xác\s*thực|mã\s*otp|รหัส\s*otp|รหัสยืนยัน|kode\s*verifikasi|رمز\s*التحقق|सत्यापन)/i.test(textSample) || /(?:(?:sent|emailed)\s+(?:the\s+|a\s+)?(?:code\s+)?to\s*(?:your\s*)?(?:email|device)|check\s*your\s*(?:email|inbox)|enter\s*the\s*(?:authentication|verification|security|login)\s*code\s*you\s*have\s*received|보낸|전송|enviado|envoyé|gesendet|отправлен)/i.test(textSample)) {
         return true;
       }
 
@@ -1830,20 +1898,20 @@
           const action = (typeof form.getAttribute === "function" ? form.getAttribute("action") : form.action) || "";
           const fId = form.id || "";
           const fCls = typeof form.className === "string" ? form.className : (typeof form.getAttribute === "function" ? form.getAttribute("class") : "") || "";
-          if (/(?:^|[\W_])(?:browser_auth|two[-_ ]*factor[-_ ]*code|totp[-_ ]*code|verify[-_ ]*code|verification[-_ ]*code|code[-_ ]*auth(?:entication)?|auth(?:entication)?[-_ ]*code|enter[-_ ]*otp|cloudflare|access|login|signin)(?:[\W_]|$)/i.test(`${action} ${fId} ${fCls}`)) {
+          if (/(?:^|[\W_])(?:browser_auth|two[-_ ]*factor[-_ ]*code|totp[-_ ]*code|verify[-_ ]*code|verification[-_ ]*code|code[-_ ]*auth(?:entication)?|auth(?:entication)?[-_ ]*code|enter[-_ ]*otp|mfa|2fa|cloudflare|access|login|signin)(?:[\W_]|$)/i.test(`${action} ${fId} ${fCls}`)) {
             return true;
           }
         }
       } catch (e) {}
 
-      // Check page URL / title auth context (must specifically target OTP/2FA code, never generic onboarding /verify/flow)
+      // Check page URL / title auth context (must specifically target OTP/2FA/MFA code, never generic onboarding /verify/flow)
       try {
         if (typeof window !== "undefined" && window.location) {
           const path = (window.location.pathname || "").toLowerCase();
           const search = (window.location.search || "").toLowerCase();
           const host = (window.location.hostname || "").toLowerCase();
           const docTitle = (typeof document !== "undefined" && document.title ? document.title : "").toLowerCase();
-          if (/(?:browser_auth|two[-_ ]*factor[-_ ]*code|second[-_ ]?factor|totp[-_ ]*code|verify[-_ ]*code|verification[-_ ]*code|code[-_ ]*auth(?:entication)?|auth(?:entication)?[-_ ]*code|cdn-cgi\/access)/i.test(path + " " + search) || /(?:cloudflareaccess\.com)/i.test(host) || /(?:two[-_ ]*factor|2fa|totp|authentication|verification)\s*(?:code|passcode|verification)/i.test(docTitle)) {
+          if (/(?:browser_auth|two[-_ ]*factor[-_ ]*code|second[-_ ]?factor|totp[-_ ]*code|verify[-_ ]*code|verification[-_ ]*code|code[-_ ]*auth(?:entication)?|auth(?:entication)?[-_ ]*code|cdn-cgi\/access|(?:^|[\/?&_-])(?:mfa|2fa)(?:$|[\/?&_-]))/i.test(path + " " + search) || /(?:cloudflareaccess\.com)/i.test(host) || /(?:two[-_ ]*factor|2fa|mfa|totp|authentication|verification)\s*(?:code|passcode|verification)/i.test(docTitle)) {
             return true;
           }
         }
@@ -1882,6 +1950,7 @@
       'input[name*="2fa_code" i]',
       'input[name*="2fa-code" i]',
       'input[name*="2facode" i]',
+      'input[name*="mfa" i]',
       'input[name*="devicecode" i]',
       'input[name*="device-code" i]',
       'input[name*="device_code" i]',
@@ -1918,6 +1987,7 @@
       'input[id*="2fa_code" i]',
       'input[id*="2fa-code" i]',
       'input[id*="2facode" i]',
+      'input[id*="mfa" i]',
       'input[id*="devicecode" i]',
       'input[id*="device-code" i]',
       'input[id*="device_code" i]',
@@ -1992,6 +2062,7 @@
       'input[aria-label*="mã xác thực" i]',
       'input[aria-label*="รหัส otp" i]',
       'input[data-testid*="otp" i]',
+      'input[data-testid*="mfa" i]',
       'input[data-testid*="verification-code" i]',
       'input[data-testid*="verification_code" i]',
       'input[data-testid*="verify-code" i]',
@@ -1999,7 +2070,9 @@
       'input[data-testid*="authentication_code" i]',
       'input[class*="CodeInput" i]',
       'input[class*="code-input" i]',
-      'input[class*="code_input" i]'
+      'input[class*="code_input" i]',
+      'input[class*="mfa-code" i]',
+      'input[class*="mfa_code" i]'
     ];
 
     for (const sel of targetedSelectors) {
@@ -2007,10 +2080,17 @@
         .filter(isInteractiveElement)
         .filter(el => !isDisqualifiedInput(el))
         .filter(el => {
-          const val = (sel.includes('name*') ? el.name : el.id) || "";
+          let val = "";
+          if (sel.includes('name*')) val = el.name || "";
+          else if (sel.includes('data-testid*')) val = (typeof el.getAttribute === "function" ? el.getAttribute("data-testid") : "") || "";
+          else if (sel.includes('id*')) val = el.id || "";
+          else if (sel.includes('placeholder*')) val = el.placeholder || "";
+          else if (sel.includes('aria-label*')) val = (typeof el.getAttribute === "function" ? el.getAttribute("aria-label") : "") || "";
+          else if (sel.includes('class*')) val = typeof el.className === "string" ? el.className : ((typeof el.getAttribute === "function" ? el.getAttribute("class") : "") || "");
+          else val = el.id || el.name || "";
           if (/(?:step|nav|tab|section|menu|wizard|sidebar|status|toggle|indicator|breadcrumb)/i.test(val)) return false;
-          if (sel.includes('*="otp"') || sel.includes('*="2fa"') || sel.includes('*="twofactor"') || sel.includes('*="two-factor"')) {
-            return /(?:^|[\W_]|(?<=[a-z])(?=[A-Z]))(?:otp|2fa|two[-_ ]*factor)(?:[\W_]|$|(?=[A-Z]))/i.test(val);
+          if (sel.includes('*="otp"') || sel.includes('*="2fa"') || sel.includes('*="mfa"') || sel.includes('*="twofactor"') || sel.includes('*="two-factor"')) {
+            return /(?:^|[\W_]|(?<=[a-z])(?=[A-Z]))(?:otp|2fa|mfa|two[-_ ]*factor)(?:[\W_]|$|(?=[A-Z]))/i.test(val);
           }
           return true;
         });
@@ -2104,19 +2184,33 @@
       }
     }
 
-    // 6. Dedicated 2FA / OTP Form Context (e.g. WHMCS browser_auth.php, SiteGround /code-authentication, email 2FA modal dialogs)
+    // 6. Dedicated 2FA / MFA / OTP Form Context (e.g. WHMCS browser_auth.php, SiteGround /code-authentication, Fiverr /mfa/generate)
     const allForms = Array.from(document.querySelectorAll("form"));
     const locPathAndSearch = (typeof window !== "undefined" && window.location)
       ? `${window.location.pathname || ""} ${window.location.search || ""}`
       : "";
-    const dedicatedAuthForms = allForms.filter(form => {
+    const authFormContextRegex = /(?:^|[\W_])(?:browser_auth|two[-_ ]*factor[-_ ]*code|second[-_ ]?factor|verify[-_ ]*code|verification[-_ ]*code|code[-_ ]*auth(?:entication)?|auth(?:entication)?[-_ ]*code|enter[-_ ]*otp|mfa|2fa)(?:[\W_]|$)/i;
+    const verificationContainerHeadingRegex = /(?:enter\s+(?:your\s+|the\s+)?(?:\d+[- ]*(?:digit|char(?:acter)?|letter)\s+)?(?:verification|security|login|authentication|confirmation|one[-_ ]*time|email|mfa|2fa|two[-_ ]*factor)\s*(?:code|passcode|pin|otp)|verification\s+code|authentication\s+code|confirmation\s+code|security\s+code|one[-_ ]*time\s+(?:code|passcode|password)|we\s+(?:just\s+|have\s+)?(?:emailed|sent)\s+(?:the\s+|a\s+|your\s+)?(?:\d+[- ]*(?:digit|char(?:acter)?|letter)\s+)?(?:verification\s+|security\s+|login\s+)?(?:code|passcode|pin|otp)\s+to|check\s+your\s+(?:email|inbox)|didn['’]?t\s+(?:get|receive)\s+(?:a\s+|the\s+)?code|输入.*?(?:验证码|校验码|动态码)|邮箱验证码|認証コード|ワンタイム|인증번호|인증코드|mã\s*xác\s*(?:thực|minh)|รหัสยืนยัน)/i;
+    const isSearchOrChromeForm = (form) => {
+      if (!form) return true;
+      if (form.closest && form.closest("header, nav, footer, aside, [role='navigation'], [role='search']")) return true;
+      const meta = `${(typeof form.getAttribute === "function" ? form.getAttribute("action") : form.action) || ""} ${form.id || ""} ${typeof form.className === "string" ? form.className : ""}`.toLowerCase();
+      if (/(?:^|[\W_])search(?:[\W_]|$)/i.test(meta)) return true;
+      if (form.querySelector && form.querySelector('input[type="search"]')) return true;
+      return false;
+    };
+    const nonSearchForms = allForms.filter(f => !isSearchOrChromeForm(f));
+    const dedicatedAuthForms = nonSearchForms.filter(form => {
       const action = (typeof form.getAttribute === "function" ? form.getAttribute("action") : form.action) || "";
       const id = form.id || "";
       const cls = typeof form.className === "string" ? form.className : (typeof form.getAttribute === "function" ? form.getAttribute("class") : "") || "";
-      return /(?:^|[\W_])(?:browser_auth|two[-_ ]*factor[-_ ]*code|second[-_ ]?factor|verify[-_ ]*code|verification[-_ ]*code|code[-_ ]*auth(?:entication)?|auth(?:entication)?[-_ ]*code|enter[-_ ]*otp)(?:[\W_]|$)/i.test(`${action} ${id} ${cls} ${allForms.length === 1 ? locPathAndSearch : ""}`);
+      const formText = (form.textContent || "").slice(0, 1200);
+      const useLoc = nonSearchForms.length === 1 || verificationContainerHeadingRegex.test(formText);
+      return authFormContextRegex.test(`${action} ${id} ${cls} ${useLoc ? locPathAndSearch : ""}`)
+        || verificationContainerHeadingRegex.test(formText);
     });
     for (const form of dedicatedAuthForms) {
-      const inputs = Array.from(form.querySelectorAll('input[type="text"], input[type="tel"], input[type="number"], input:not([type])'))
+      const inputs = Array.from(form.querySelectorAll('input[type="text"], input[type="tel"], input[type="number"], input[type="password"], input:not([type])'))
         .filter(isInteractiveElement)
         .filter(el => !isDisqualifiedInput(el));
       if (inputs.length === 1) {
@@ -2127,6 +2221,88 @@
         }
       }
       if (inputs.length >= 4 && inputs.length <= 8) return sortInputsByVisualOrder(inputs);
+    }
+
+    // 6b. Guarded Segmented-Group Detector (handles 4-8 sibling OTP boxes without maxlength="1" or
+    // autocomplete="one-time-code", e.g. Fiverr React dW maxlength="6,6,6,6,6,1" or plain underline numeric boxes)
+    const segCandidateInputs = Array.from(document.querySelectorAll(
+      'input[type="text"], input[type="tel"], input[type="number"], input[type="password"], input:not([type])'
+    )).filter(isInteractiveElement).filter(el => !isDisqualifiedInput(el));
+
+    if (segCandidateInputs.length >= 4) {
+      const rowGroups = new Map();
+      for (const inp of segCandidateInputs) {
+        let groupKey = inp.parentElement || null;
+        if (!groupKey) continue;
+        // If each box is wrapped in its own single-input wrapper div/span, group by the shared row container
+        const siblingsInParent = typeof groupKey.querySelectorAll === "function"
+          ? Array.from(groupKey.querySelectorAll('input:not([type="hidden"])')).length
+          : 0;
+        if (siblingsInParent === 1 && groupKey.parentElement) {
+          groupKey = groupKey.parentElement;
+        }
+        if (!rowGroups.has(groupKey)) rowGroups.set(groupKey, []);
+        rowGroups.get(groupKey).push(inp);
+      }
+
+      const isMfaOrOtpUrl = authFormContextRegex.test(locPathAndSearch);
+      for (const [rowEl, group] of rowGroups.entries()) {
+        if (group.length < 4 || group.length > 8) continue;
+
+        // Reject groups whose inputs have distinct non-code form field names/placeholders (e.g. min_price, max_price, qty, city)
+        const distinctPlaceholders = new Set(group.map(i => (i.placeholder || "").trim().toLowerCase()).filter(p => p.length > 2 && !/^[-•*0x_#]+$/i.test(p)));
+        const distinctBaseNames = new Set(group.map(i => (i.name || "").trim().toLowerCase().replace(/[\d_\-\[\]]+/g, "")).filter(Boolean));
+        if (distinctPlaceholders.size >= 2 || distinctBaseNames.size >= 2) continue;
+
+        // Require segmented-box shape: numeric/digit hint, short maxlength (<= 8), or compact visual row boxes
+        let numericHintCount = 0;
+        let shortMaxLenCount = 0;
+        let compactBoxCount = 0;
+        for (const inp of group) {
+          const imode = (typeof inp.getAttribute === "function" ? (inp.getAttribute("inputmode") || "") : "").toLowerCase();
+          const pat = (typeof inp.getAttribute === "function" ? (inp.getAttribute("pattern") || "") : "");
+          const itype = (inp.type || "").toLowerCase();
+          const minAttr = typeof inp.getAttribute === "function" ? inp.getAttribute("min") : null;
+          const maxAttr = typeof inp.getAttribute === "function" ? inp.getAttribute("max") : null;
+          const ml = parseInt(typeof inp.getAttribute === "function" ? inp.getAttribute("maxlength") : inp.maxLength, 10);
+          if (imode === "numeric" || imode === "decimal" || /^\[?0-9\]?\*?$|\\d/.test(pat) || itype === "tel" || itype === "number" || (minAttr === "0" && maxAttr === "9")) {
+            numericHintCount++;
+          }
+          if (!isNaN(ml) && ml >= 1 && ml <= 8) {
+            shortMaxLenCount++;
+          }
+          if (typeof inp.getBoundingClientRect === "function") {
+            const r = inp.getBoundingClientRect();
+            if (r && r.width > 0 && r.width <= 90 && r.height > 0 && r.height <= 90) {
+              compactBoxCount++;
+            }
+          }
+        }
+        const looksSegmented = numericHintCount >= group.length - 1
+          || shortMaxLenCount === group.length
+          || compactBoxCount === group.length;
+        if (!looksSegmented) continue;
+
+        // Strict verification-code context gate: climb up to 6 ancestors (stopping before BODY/HTML or >2500 chars)
+        let ctxEl = rowEl;
+        let ctxText = "";
+        for (let step = 0; step < 6 && ctxEl; step++) {
+          const tag = (ctxEl.tagName || "").toUpperCase();
+          if (tag === "HTML") break;
+          const txt = (ctxEl.textContent || "").replace(/\s+/g, " ").trim();
+          if (txt.length <= 2500) {
+            ctxText = txt;
+          }
+          if (verificationContainerHeadingRegex.test(ctxText)) break;
+          if (tag === "BODY" || tag === "MAIN" || tag === "FORM") break;
+          ctxEl = ctxEl.parentElement;
+        }
+        const hasStrongContext = verificationContainerHeadingRegex.test(ctxText)
+          || (isMfaOrOtpUrl && /(?:code|verify|verification|otp|pin|passcode|resend|验证码)/i.test(ctxText));
+        if (hasStrongContext) {
+          return sortInputsByVisualOrder(group);
+        }
+      }
     }
 
     // 7. contenteditable OTP components
@@ -2237,7 +2413,7 @@
 
     function sanitizeEmail(email) {
       if (!email) return "";
-      let clean = String(email).trim().replace(/^[<(\['"]+/, "").replace(/[>'\])".,;:!?]+$/, "").trim();
+      let clean = String(email).trim().replace(/[•●∗]/g, "*").replace(/^[<(\['"]+/, "").replace(/[>'\])".,;:!?]+$/, "").trim();
       const atIdx = clean.lastIndexOf("@");
       if (atIdx <= 0) return clean;
       const local = clean.slice(0, atIdx);
@@ -2251,8 +2427,8 @@
         const last = labels[labels.length - 1];
         const prevLower = prev.toLowerCase();
         const lastLower = last.toLowerCase();
-        const isCapAfterLowerTld = commonTlds.has(prevLower) && /^[a-z]+$/.test(prev) && /^[A-Z]/.test(last);
-        const isGluedUiWord = commonTlds.has(prevLower) && !commonTlds.has(lastLower) && /^(?:verification|verify|enter|check|please|code|resend|submit|continue|login|signin|signup|confirm|didn|back|next|click|expires|valid|otp|pin|passcode)$/i.test(lastLower);
+        const isCapAfterLowerTld = (commonTlds.has(prevLower) || prev.includes("*")) && /^[a-z*]+$/.test(prev) && /^[A-Z]/.test(last);
+        const isGluedUiWord = (commonTlds.has(prevLower) || prev.includes("*")) && !commonTlds.has(lastLower) && /^(?:verification|verify|enter|check|please|code|resend|submit|continue|login|signin|signup|confirm|didn|back|next|click|expires|valid|otp|pin|passcode)$/i.test(lastLower);
         if (isCapAfterLowerTld || isGluedUiWord) {
           labels.pop();
         } else {
@@ -2262,7 +2438,15 @@
 
       // 2. Strip non-alpha / CamelCase / same-case UI suffixes glued to the final TLD
       let tld = labels[labels.length - 1];
-      if (!/^xn--/i.test(tld)) {
+      if (tld.includes("*")) {
+        // Preserve `*` wildcards in masked TLDs (e.g. `1**********@g****.c**`), stripping only non-email noise or glued UI suffixes
+        tld = tld.replace(/[^a-zA-Z*]+.*$/, "");
+        const maskedGlue = tld.match(/^([a-zA-Z]*\*+)([A-Z][a-zA-Z]*)$/);
+        if (maskedGlue && /^(?:verification|verify|code|enter|check|inbox|didn|resend|submit|continue|login|signin|signup|back|next|please|confirm|passcode|otp|token|expires|valid|security|auth|account|email|click|step|your|sent)/i.test(maskedGlue[2])) {
+          tld = maskedGlue[1];
+        }
+        labels[labels.length - 1] = tld;
+      } else if (!/^xn--/i.test(tld)) {
         // Non-punycode TLDs never contain digits, hyphens, or non-ASCII characters
         const alphaPrefix = tld.match(/^([a-zA-Z]{2,})(?=[^a-zA-Z])/);
         if (alphaPrefix) {
@@ -2285,21 +2469,35 @@
       return `${local}@${labels.join(".")}`;
     }
 
-    function isValidUserEmail(email) {
+    function isValidUserEmail(email, allowMasked = false) {
       const clean = sanitizeEmail(email).toLowerCase();
       if (!clean) return false;
-      if (!/^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$/.test(clean)) return false;
-      const tld = clean.split(".").pop() || "";
-      if (!(/^[a-z]{2,24}$/.test(tld) || /^xn--[a-z0-9-]{2,59}$/.test(tld))) return false;
       if (systemEmailRegex.test(clean) || dummyDomainRegex.test(clean)) return false;
+      if (!clean.includes("*")) {
+        if (!/^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$/.test(clean)) return false;
+        const tld = clean.split(".").pop() || "";
+        if (!(/^[a-z]{2,24}$/.test(tld) || /^xn--[a-z0-9-]{2,59}$/.test(tld))) return false;
+        return true;
+      }
+      if (!allowMasked) return false;
+      // Strict masked-email acceptance (Tier-1 high-fidelity sentence context only):
+      // requires dotted domain (`g****.c**`), alphanumeric anchors in both local and domain, and valid TLD mask (`c**`).
+      if (!/^[a-zA-Z0-9_.+*-]+@[a-zA-Z0-9*-]+(?:\.[a-zA-Z0-9*-]+)+$/.test(clean)) return false;
+      const atIdx = clean.lastIndexOf("@");
+      const local = clean.slice(0, atIdx);
+      const dom = clean.slice(atIdx + 1);
+      if (!/[a-z0-9]/.test(local) || !/[a-z0-9]/.test(dom)) return false;
+      const tld = dom.split(".").pop() || "";
+      if (!/^[a-z*]{2,24}$/.test(tld)) return false;
       return true;
     }
 
     // 1. High-fidelity sentence matching: e.g. "sent a 6-digit verification code to alex.turner@example.com"
+    // or "We emailed the code to 1**********@g****.c**, check your inbox"
     const sentencePatterns = [
-      /(?:sent\s+(?:a\s+)?(?:\d+[- ]*(?:digit|char(?:acter)?|letter)\s+)?(?:verification\s+|security\s+|login\s+|device\s+|auth\s+)?(?:code|passcode|email|link|pin)\s+to|(?:verification|security)\s+code\s+sent\s+to|code\s+(?:was|has\s+been)\s+sent\s+to|sent\s+to|sent\s+an\s+email\s+to|check\s+your\s+email\s+at|发送至|发送到|已将验证码发送(?:至|到)|已向.*?发送验证码)\s*:?\s*([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)/i,
-      /(?:to\s+protect\s+your\s+account[^\n]*?sent[^\n]*?to)\s*([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)/i,
-      /([a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+)\s*(?:has\s+been\s+sent|receives?\s+(?:the|a)\s+code|接收验证码)/i
+      /(?:(?:sent|emailed)\s+(?:the\s+|a\s+|your\s+)?(?:\d+[- ]*(?:digit|char(?:acter)?|letter)\s+)?(?:verification\s+|security\s+|login\s+|device\s+|auth\s+)?(?:code|passcode|email|link|pin)\s+to|(?:verification|security)\s+code\s+(?:sent|emailed)\s+to|code\s+(?:was|has\s+been)\s+(?:sent|emailed)\s+to|(?:sent|emailed)\s+to|sent\s+an\s+email\s+to|check\s+your\s+email\s+at|发送至|发送到|已将验证码发送(?:至|到)|已向.*?发送验证码)\s*:?\s*([a-zA-Z0-9_.+*•●∗-]+@[a-zA-Z0-9*•●∗-]+\.[a-zA-Z0-9*•●∗.-]+)/i,
+      /(?:to\s+protect\s+your\s+account[^\n]*?(?:sent|emailed)[^\n]*?to)\s*([a-zA-Z0-9_.+*•●∗-]+@[a-zA-Z0-9*•●∗-]+\.[a-zA-Z0-9*•●∗.-]+)/i,
+      /([a-zA-Z0-9_.+*•●∗-]+@[a-zA-Z0-9*•●∗-]+\.[a-zA-Z0-9*•●∗.-]+)\s*(?:has\s+been\s+(?:sent|emailed)|receives?\s+(?:the|a)\s+code|接收验证码)/i
     ];
 
     const textNodes = Array.from(document.querySelectorAll("p, div, span, b, strong, em, td, li, h1, h2, h3, h4, section, main, article"));
@@ -2315,13 +2513,17 @@
     }
     scoredNodes.sort((a, b) => a.text.length - b.text.length || a.idx - b.idx);
 
+    let maskedSentenceCandidate = null;
     for (const item of scoredNodes) {
       for (const pat of sentencePatterns) {
         const match = item.text.match(pat);
         if (match && match[1]) {
           const cleaned = sanitizeEmail(match[1]);
-          if (isValidUserEmail(cleaned)) {
+          if (isValidUserEmail(cleaned, false)) {
             return cleaned;
+          }
+          if (!maskedSentenceCandidate && isValidUserEmail(cleaned, true)) {
+            maskedSentenceCandidate = cleaned;
           }
         }
       }
@@ -2380,6 +2582,10 @@
       if (candidates.length === 1) {
         return candidates[0];
       }
+    }
+
+    if (maskedSentenceCandidate) {
+      return maskedSentenceCandidate;
     }
 
     return null;
@@ -2690,7 +2896,12 @@
 
     // Case 3: Segmented multi-box inputs (4, 6, 8 numeric/alpha/alphanumeric boxes)
     if (inputs.length > 1) {
-      // Attempt full-code clipboard paste event on first input
+      const boxCount = Math.min(inputs.length, cleanCode.length);
+      const allBoxesPopulated = () => boxCount > 0 && inputs.slice(0, boxCount).every(
+        (inp, idx) => String(inp.value || "").toUpperCase() === cleanCode[idx].toUpperCase()
+      );
+
+      // 3a. Attempt full-code clipboard paste event on first input
       try {
         if (typeof inputs[0].focus === "function") inputs[0].focus();
         const dt = new DataTransfer();
@@ -2703,14 +2914,21 @@
         inputs[0].dispatchEvent(pasteEvt);
       } catch (e) {}
 
-      // If the page's paste handler already populated every box accurately, avoid clobbering it
-      const boxCount = Math.min(inputs.length, cleanCode.length);
-      const pastePopulated = boxCount > 0 && inputs.slice(0, boxCount).every(
-        (inp, idx) => String(inp.value || "").toUpperCase() === cleanCode[idx].toUpperCase()
-      );
+      // 3b. React onChange multi-char splitter (e.g. Fiverr dW: maxLength=6 on box 0, no onPaste handler):
+      // if box 0 accepts the full code length (maxLength >= cleanCode.length or unset != 1), try setting the
+      // full code once so React distributes digits atomically without per-box closure overwrites.
+      if (!allBoxesPopulated()) {
+        const attrMax = typeof inputs[0].getAttribute === "function" ? inputs[0].getAttribute("maxlength") : null;
+        const firstMaxRaw = (attrMax !== null && attrMax !== undefined && attrMax !== "") ? attrMax : inputs[0].maxLength;
+        const firstMaxLen = parseInt(firstMaxRaw, 10);
+        const firstAcceptsFullCode = (!isNaN(firstMaxLen) && firstMaxLen >= cleanCode.length);
+        if (firstAcceptsFullCode) {
+          setValueFn(inputs[0], cleanCode, { skipPaste: true });
+        }
+      }
 
-      // Otherwise fill each box individually without dispatching redundant per-box paste events
-      if (!pastePopulated) {
+      // 3c. Fallback: fill each box individually if neither paste nor multi-char onChange populated all boxes
+      if (!allBoxesPopulated()) {
         for (let i = 0; i < boxCount; i++) {
           const char = cleanCode[i];
           const inp = inputs[i];
@@ -2834,7 +3052,9 @@
     const frameHost = (typeof window !== "undefined" && window.location && window.location.hostname) ? window.location.hostname : domain;
     const isIframe = (typeof window !== "undefined" && window.top && window.self !== window.top);
     const domainDisabled = typeof isDomainDisabled === "function" ? isDomainDisabled(domain) : false;
-    const detectedEmail = findEmailOnPage();
+    const detectedEmail = typeof resolveDetectedPageEmail === "function"
+      ? (resolveDetectedPageEmail(domain) || null)
+      : findEmailOnPage();
     const otpInputs = findOtpInputs();
     const emailInput = typeof findEmailInput === "function" ? findEmailInput() : null;
     const brandHint = typeof detectPageBrandHint === "function" ? detectPageBrandHint() : "";
@@ -3116,7 +3336,7 @@
       }
     }
 
-    let detectedEmail = findEmailOnPage();
+    let detectedEmail = resolveDetectedPageEmail(domain);
 
     function updateDetectedEmail(newEmail) {
       if (!newEmail || newEmail === detectedEmail) return;
@@ -3300,7 +3520,7 @@
     async function doPoll(btn) {
       if (btn) btn.textContent = "...";
       try {
-        const cur = findEmailOnPage();
+        const cur = resolveDetectedPageEmail(domain);
         if (cur) updateDetectedEmail(cur);
         const effAcc = cur || detectedEmail;
         const query = buildApiQuery(domain, effAcc, { strictAccount: Boolean(effAcc), allowExpired: false });
@@ -3365,7 +3585,7 @@
         if (isPollingInflight) return;
         isPollingInflight = true;
         try {
-          const cur = findEmailOnPage();
+          const cur = resolveDetectedPageEmail(domain);
           if (cur) updateDetectedEmail(cur);
           const effAcc = cur || detectedEmail;
           const query = buildApiQuery(domain, effAcc, { strictAccount: Boolean(effAcc), allowExpired: false });

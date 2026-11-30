@@ -791,6 +791,117 @@ Date: {dt_str}
         self.assertTrue(old_cand["is_expired"], "10-hour-old universal OTP must be flagged is_expired=True in diagnose()")
         self.assertEqual(old_cand["status"], "EXPIRED")
 
+    def test_sqlite_fiverr_shortbody_masked_strict_and_diagnose_bounded_fetches(self):
+        """
+        Fiverr single-line shortBody must extract directly without calling fetch_thread(),
+        support strict masked-account filtering (`1**********@g****.c**`), and diagnose()
+        must NOT invoke CLI fetch_thread() on historical non-OTP Fiverr emails (bounded CLI fetches).
+        """
+        now = datetime(2026, 11, 30, 9, 57, 30)
+        ts_active = (now - timedelta(seconds=39)).timestamp()
+
+        insert_mock_message(
+            self.db_path,
+            pk=743653,
+            sender="Fiverr <noreply@e.fiverr.com>",
+            recipient="123xxxxxxh@gmail.com",
+            subject="Here's Your Fiverr Verification Code",
+            short_body=(
+                "Use This Code To Log In Hi sampleuser, You’ve just requested to access your "
+                "Fiverr account from a new device. Use this code to log in: 221440 Device Chrome 156"
+            ),
+            received_ts=ts_active,
+        )
+        # Seed 8 historical non-OTP Fiverr emails + 3 old login alerts (>24h ago)
+        for i in range(8):
+            insert_mock_message(
+                self.db_path,
+                pk=730000 + i,
+                sender="Fiverr <noreply@e.fiverr.com>",
+                recipient="123xxxxxxh@gmail.com",
+                subject=f"You’ve got new messages from Freelancer {i}",
+                short_body=f"Hi sampleuser, Freelancer {i} messaged you regarding your Fiverr order.",
+                received_ts=(now - timedelta(days=5 + i)).timestamp(),
+            )
+        for i in range(3):
+            insert_mock_message(
+                self.db_path,
+                pk=731000 + i,
+                sender="Fiverr <noreply@e.fiverr.com>",
+                recipient="123xxxxxxh@gmail.com",
+                subject="New login on your Fiverr account",
+                short_body="Are You Trying To Log In From a New Device? Device Chrome 156.",
+                received_ts=(now - timedelta(days=10 + i)).timestamp(),
+            )
+
+        client = SparkClient(sqlite_path=self.db_path, spark_bin="/usr/bin/false")
+        fetched = []
+        client.fetch_thread = lambda mid: (fetched.append(mid) or "")
+
+        # 1. Direct shortBody resolution with strict masked account — zero fetch_thread calls!
+        otp = client.get_latest_otp(
+            domain="fiverr.com",
+            account="1**********@g****.c**",
+            strict_account=True,
+            now=now,
+        )
+        self.assertIsNotNone(otp)
+        self.assertEqual(otp.code, "221440")
+        self.assertEqual(otp.service, "fiverr_auth")
+        self.assertEqual(fetched, [], "Fiverr shortBody must resolve directly without fetch_thread()")
+
+        # 2. Strict mismatched masked account must be rejected
+        otp_wrong = client.get_latest_otp(
+            domain="fiverr.com",
+            account="2**********@g****.c**",
+            strict_account=True,
+            now=now,
+        )
+        self.assertIsNone(otp_wrong)
+
+        # 3. diagnose() must match masked account AND make 0 fetch_thread calls for old non-OTP / >24h alerts
+        diag = client.diagnose(
+            target="fiverr.com",
+            account="1**********@g****.c**",
+            strict_account=True,
+            now=now,
+        )
+        self.assertEqual(fetched, [], "diagnose() must skip CLI fetch_thread on old non-OTP/non-recent emails")
+        self.assertIsNotNone(diag["resolved_otp"])
+        self.assertEqual(diag["resolved_otp"]["code"], "221440")
+        cand = next((c for c in diag["candidates"] if c["message_id"] == "743653"), None)
+        self.assertIsNotNone(cand)
+        self.assertTrue(cand["account_match"])
+        self.assertEqual(cand["status"], "VALID_ACTIVE")
+
+        # 4. Even with allow_expired=True and many alert emails, uncached CLI fetches stay capped at <= 2
+        diag_exp = client.diagnose(
+            target="fiverr.com",
+            allow_expired=True,
+            now=now,
+        )
+        self.assertLessEqual(len(fetched), 2, f"Uncached CLI fetches in diagnose() must be capped at 2, got {fetched}")
+
+        # 5. Guardrail: diagnose() must NEVER run unbounded SQL `LIKE` scans across messages.sqlite
+        executed_sql = []
+        orig_connect = sqlite3.connect
+
+        def traced_connect(*args, **kwargs):
+            conn = orig_connect(*args, **kwargs)
+            conn.set_trace_callback(executed_sql.append)
+            return conn
+
+        from unittest.mock import patch
+        with patch("spark_otp.spark_client.sqlite3.connect", side_effect=traced_connect):
+            client.diagnose(
+                target="fiverr.com",
+                account="1**********@g****.c**",
+                strict_account=True,
+                now=now,
+            )
+        like_queries = [q for q in executed_sql if "LIKE" in q.upper()]
+        self.assertEqual(like_queries, [], f"diagnose() must not execute full-table LIKE scans: {like_queries}")
+
 if __name__ == "__main__":
     unittest.main()
 

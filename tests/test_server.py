@@ -407,6 +407,44 @@ class TestServer(unittest.TestCase):
         finally:
             MockSparkClient.diagnose = orig_diag
 
+    def test_endpoints_preserve_masked_account_wildcards(self):
+        """Masked account hints like `1**********@g****.c**` must preserve `*` through /api/otp and /api/diagnose."""
+        masked = "1**********@g****.c**"
+        url = f"http://127.0.0.1:{self.port}/api/otp?domain=test.domain.com&account={masked}&strict_account=1"
+        req = urllib.request.urlopen(url)
+        self.assertEqual(req.status, 200)
+        self.assertEqual(self.mock_client.last_account, masked)
+
+        url_diag = f"http://127.0.0.1:{self.port}/api/diagnose?target=test.domain.com&account={masked}&strict_account=1"
+        req_diag = urllib.request.urlopen(url_diag)
+        data_diag = json.loads(req_diag.read().decode("utf-8"))
+        self.assertEqual(data_diag["query"]["account"], masked)
+
+    def test_stream_records_single_miss_on_close_without_hit(self):
+        """When /api/stream closes without ever resolving an OTP, it records a single miss telemetry event."""
+        from spark_otp.telemetry import telemetry
+        before_events = list(telemetry.get_metrics()["recent_events"])
+        before_misses = sum(
+            1 for e in before_events if e["endpoint"] == "/api/stream" and e["status"] == "miss" and e["domain"] == "wrong.domain.com"
+        )
+        url = f"http://127.0.0.1:{self.port}/api/stream?domain=wrong.domain.com"
+        req = urllib.request.urlopen(url, timeout=3)
+        line = req.readline().decode("utf-8")
+        self.assertIn(": keepalive", line)
+        req.close()
+        # Wait for the next keepalive write (2s poll) to observe client disconnect and execute finally block
+        found = False
+        for _ in range(30):
+            after_events = list(telemetry.get_metrics()["recent_events"])
+            after_misses = sum(
+                1 for e in after_events if e["endpoint"] == "/api/stream" and e["status"] == "miss" and e["domain"] == "wrong.domain.com"
+            )
+            if after_misses > before_misses:
+                found = True
+                break
+            time.sleep(0.15)
+        self.assertTrue(found, "Expected /api/stream to record a single miss telemetry event after disconnect without hit")
+
 if __name__ == "__main__":
     unittest.main()
 

@@ -1652,6 +1652,117 @@ Please contact support if you did not request this change.
         self.assertEqual(detect_ttl("Expires in one hour."), 3600)
         self.assertEqual(detect_ttl("Valid for an hour."), 3600)
 
+    def test_fiverr_shortbody_activation_and_subdomain_matching(self):
+        """
+        Fiverr MFA emails send from `noreply@e.fiverr.com` with single-line shortBody
+        `Use this code to log in: <6-digit>`. Must resolve via `fiverr_auth`, `generic_otp`,
+        and universal fallback (`rules=[]`), and match `www.fiverr.com`, `pro.fiverr.com`,
+        and `auth.fiverr.com` without flagging `e.fiverr.com` as a conflicting tenant subdomain.
+        """
+        now = datetime(2026, 11, 30, 9, 57, 30)
+        short_body_thread = (
+            "ID: 743653\n"
+            "Subject: Here's Your Fiverr Verification Code\n"
+            "From: Fiverr <noreply@e.fiverr.com>\n"
+            "To: user123456@gmail.com\n"
+            "Date: 2026-11-30 09:56:51\n\n"
+            "Use This Code To Log In Hi sampleuser, You’ve just requested to access your Fiverr "
+            "account from a new device. Use this code to log in: 221440 Device Chrome 156, Mac OS X "
+            "Approximate Location , , United States Time November 30th, 01:56 GMT If you \n"
+        )
+
+        for dom in ("fiverr.com", "www.fiverr.com", "pro.fiverr.com", "auth.fiverr.com"):
+            res = extract_otp_from_thread(short_body_thread, domain_filter=dom, now=now)
+            self.assertIsNotNone(res, f"Failed to extract Fiverr shortBody for domain {dom}")
+            self.assertEqual(res.code, "221440")
+            self.assertEqual(res.service, "fiverr_auth")
+
+        # Also works via generic_otp rule alone and universal fallback (rules=[])
+        generic_only = [r for r in DEFAULT_RULES if r.name == "generic_otp"]
+        res_generic = extract_otp_from_thread(short_body_thread, domain_filter="fiverr.com", rules=generic_only, now=now)
+        self.assertIsNotNone(res_generic)
+        self.assertEqual(res_generic.code, "221440")
+        self.assertEqual(res_generic.service, "generic_otp")
+
+        res_univ = extract_otp_from_thread(short_body_thread, domain_filter="fiverr.com", rules=[], now=now)
+        self.assertIsNotNone(res_univ)
+        self.assertEqual(res_univ.code, "221440")
+        self.assertEqual(res_univ.service, "universal_otp")
+
+        # Fiverr signup activation format
+        activation_thread = (
+            "ID: 24239\n"
+            "Subject: Fiverr: Activate Your New Account\n"
+            "From: Fiverr <noreply@e.fiverr.com>\n"
+            "To: user123456@gmail.com\n"
+            "Date: 2026-11-30 09:56:51\n\n"
+            "You're almost there! Just confirm your email. To activate your account, please enter "
+            "this code. Your Code: 298857 Thanks, The Fiverr Team\n"
+        )
+        res_act = extract_otp_from_thread(activation_thread, domain_filter="fiverr.com", now=now)
+        self.assertIsNotNone(res_act)
+        self.assertEqual(res_act.code, "298857")
+        self.assertEqual(res_act.service, "fiverr_auth")
+
+        # Adversarial: non-OTP Fiverr emails (new login alert, password reset, promo) must NOT match
+        non_otp_new_login = (
+            "ID: 736150\n"
+            "Subject: New login on your Fiverr account\n"
+            "From: Fiverr <noreply@e.fiverr.com>\n"
+            "To: user123456@gmail.com\n"
+            "Date: 2026-11-30 09:56:51\n\n"
+            "Are You Trying To Log In From a New Device? Device Chrome 156, Mac OS X.\n"
+        )
+        self.assertIsNone(extract_otp_from_thread(non_otp_new_login, domain_filter="fiverr.com", now=now))
+
+        promo_thread = (
+            "ID: 736151\n"
+            "Subject: Fiverr Cyber Monday Verification Offer\n"
+            "From: Fiverr <noreply@e.fiverr.com>\n"
+            "To: user123456@gmail.com\n"
+            "Date: 2026-11-30 09:56:51\n\n"
+            "Use this code to save 20% on your next order: SAVE2026\n"
+        )
+        self.assertIsNone(extract_otp_from_thread(promo_thread, domain_filter="fiverr.com", now=now))
+
+    def test_masked_email_sanitization_and_wildcard_matching(self):
+        """
+        Masked MFA hint emails (e.g. Fiverr `1**********@g****.c**` with variable asterisk length)
+        must retain `*` in sanitize_account_email and match the true mailbox in recipient_matches_account
+        without loosening strict non-masked matching or allowing wildcard-only / mismatched false hits.
+        """
+        # Sanitization preserves masked TLDs and normalizes bullet masks
+        self.assertEqual(sanitize_account_email("1**********@g****.c**"), "1**********@g****.c**")
+        self.assertEqual(sanitize_account_email("1••••@g••••.c••"), "1****@g****.c**")
+        self.assertEqual(sanitize_account_email("1**********@g****.c**Verification"), "1**********@g****.c**")
+        self.assertEqual(sanitize_account_email("1**********@g****.c**.Enter"), "1**********@g****.c**")
+        self.assertEqual(sanitize_account_email("a***@gmail.com"), "a***@gmail.com")
+
+        # Positive variable-length wildcard matches (10-char local vs 11-char mask `1**********`)
+        self.assertTrue(recipient_matches_account("123xxxxxxh@gmail.com", "1**********@g****.c**"))
+        self.assertTrue(recipient_matches_account("User <123xxxxxxh@gmail.com>", "1**********@g****.c**"))
+        self.assertTrue(recipient_matches_account("123xxxxxxxxxxxxxr@gmail.com", "1**********@g****.c**"))
+        self.assertTrue(recipient_matches_account("123xxxxxxh@gmail.com", "1***h@gmail.com"))
+        self.assertTrue(recipient_matches_account("alice@gmail.com", "a***@gmail.com"))
+        self.assertTrue(recipient_matches_account("alice@gmail.com", "a***e@g****.c**"))
+
+        # Negative / adversarial mismatch cases
+        self.assertFalse(recipient_matches_account("ytestmail0@gmail.com", "1**********@g****.c**"))
+        self.assertFalse(recipient_matches_account("123xxxxxxh@yahoo.com", "1**********@g****.c**"))
+        self.assertFalse(recipient_matches_account("123xxxxxxh@gmail.org", "1**********@g****.c**"))
+        self.assertFalse(recipient_matches_account("123xxxxxxh@g.evil.com", "1**********@g****.c**"))
+        self.assertFalse(recipient_matches_account("1@gmail.com", "1**********@g****.c**"))
+        self.assertFalse(recipient_matches_account("b123@gmail.com", "a***@gmail.com"))
+        self.assertFalse(recipient_matches_account("a123@yahoo.com", "a***@gmail.com"))
+        self.assertFalse(recipient_matches_account("alex@gmail.com", "a***e@gmail.com"))
+        # Wildcard-only local or domain must NEVER match
+        self.assertFalse(recipient_matches_account("alice@gmail.com", "***@gmail.com"))
+        self.assertFalse(recipient_matches_account("alice@gmail.com", "a***@***.***"))
+        self.assertFalse(recipient_matches_account("alice@gmail.com", "*@*.*"))
+        # Strict non-masked exact matching remains intact
+        self.assertFalse(recipient_matches_account("123xxxxxxh@gmail.com", "123xxxxxx@gmail.com"))
+        self.assertTrue(recipient_matches_account("123xxxxxxh@gmail.com", "123xxxxxxh@gmail.com"))
+
 if __name__ == "__main__":
     unittest.main()
 

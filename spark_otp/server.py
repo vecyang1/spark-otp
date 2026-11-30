@@ -383,8 +383,10 @@ class OTPRequestHandler(BaseHTTPRequestHandler):
 
         last_code = None
         last_msg_id = None
+        recorded_error = False
         timeout_seconds = 180  # 3 minute max stream lifetime
         start_time = time.time()
+        stream_t0 = time.perf_counter()
 
         try:
             while time.time() - start_time < timeout_seconds:
@@ -403,6 +405,7 @@ class OTPRequestHandler(BaseHTTPRequestHandler):
                         strict_account=strict_account,
                     )
                 except Exception as e:
+                    recorded_error = True
                     telemetry.record(
                         endpoint="/api/stream",
                         duration_ms=0.0,
@@ -446,6 +449,15 @@ class OTPRequestHandler(BaseHTTPRequestHandler):
                 time.sleep(5 if last_code else 2)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             pass
+        finally:
+            if last_code is None and not recorded_error:
+                telemetry.record(
+                    endpoint="/api/stream",
+                    duration_ms=(time.perf_counter() - stream_t0) * 1000,
+                    status="miss",
+                    domain=domain,
+                    account=account,
+                )
 
     def log_message(self, format, *args):
         # Suppress noisy standard request logging in production

@@ -3613,6 +3613,434 @@ class TestGluedEmailAndPureAlphaOtp(unittest.TestCase):
             self.assertTrue(r["pageErrHasError"], f"{target}: Chinese 验证码无效或已过期 error must be detected")
             self.assertTrue(r["totpBlocked"], f"{target}: /secondFactor/ TOTP Authenticator mode must stay blocked")
 
+
+class TestFiverrMfaAndSegmentedDetection(unittest.TestCase):
+    """
+    Two-sided regression tests for Fiverr /mfa/generate & modern segmented OTP inputs:
+    - Positive: Fiverr dW maxlength=6,6,6,6,6,1 + header search form + masked email
+      1**********@g****.c**, plain underline numeric boxes, data-testid*="otp" filter fix,
+      React onChange-splitting atomic segmented fill, and matching sessionStorage reconciliation.
+    - Adversarial: SMS 6-box modal, Authenticator App / TOTP 6-box modal, Credit Card CVV,
+      6 arbitrary numeric inputs on a non-verification page, and mismatched stale sessionStorage email.
+    """
+
+    def test_fiverr_mfa_positive_and_adversarial_parity(self):
+        content_js = (REPO_ROOT / "extension" / "content.js").read_text(encoding="utf-8")
+        user_js = (REPO_ROOT / "userscript" / "spark-otp.user.js").read_text(encoding="utf-8")
+
+        js_code = r"""
+        const vm = require("vm");
+        const contentJs = __CONTENT_JS__;
+        const userJs = __USER_JS__;
+
+        function extractSsot(src) {
+            const s = "// === BEGIN CORE DOM DETECTION ENGINE (SSOT) ===";
+            const e = "// === END CORE DOM DETECTION ENGINE (SSOT) ===";
+            const si = src.indexOf(s);
+            const ei = src.indexOf(e);
+            if (si === -1 || ei === -1) throw new Error("SSOT markers missing");
+            return src.slice(si, ei + e.length);
+        }
+
+        function matchesOne(el, raw) {
+            const s = raw.trim();
+            if (!s) return false;
+            const parts = s.match(/^[a-z0-9_-]+|\[[^\]]+\]|\.[a-z0-9_-]+|#[a-z0-9_-]+|:not\([^)]+\)/gi);
+            if (!parts) return false;
+            for (const p of parts) {
+                if (p.startsWith(":not(")) {
+                    if (matchesOne(el, p.slice(5, -1))) return false;
+                } else if (p.startsWith("[")) {
+                    const m = p.match(/^\[([^\]=*^$]+)(?:(\*?=)"([^"]*)"(\s+i)?)?\]$/i);
+                    if (!m) return false;
+                    const [, attr, op, val, ci] = m;
+                    const actual = el.getAttribute(attr);
+                    if (!op) { if (actual === null) return false; }
+                    else if (op === "=") {
+                        if (actual === null) return false;
+                        if (ci ? actual.toLowerCase() !== val.toLowerCase() : actual !== val) return false;
+                    } else if (op === "*=") {
+                        if (actual === null) return false;
+                        if (ci ? !actual.toLowerCase().includes(val.toLowerCase()) : !actual.includes(val)) return false;
+                    }
+                } else if (p.startsWith(".")) {
+                    if (!(el.className || "").split(/\s+/).includes(p.slice(1))) return false;
+                } else if (p.startsWith("#")) {
+                    if (el.id !== p.slice(1)) return false;
+                } else {
+                    if (el.tagName.toLowerCase() !== p.toLowerCase()) return false;
+                }
+            }
+            return true;
+        }
+
+        function matchesSimple(el, sel) {
+            return sel.split(",").some(part => matchesOne(el, part));
+        }
+
+        function makeNode(tag, attrs = {}, text = "", children = []) {
+            const listeners = {};
+            const node = {
+                tagName: tag.toUpperCase(),
+                nodeType: 1,
+                type: attrs.type || "",
+                name: attrs.name || "",
+                id: attrs.id || "",
+                placeholder: attrs.placeholder || "",
+                autocomplete: attrs.autocomplete || "",
+                className: attrs.class || "",
+                maxLength: attrs.maxlength !== undefined ? parseInt(attrs.maxlength, 10) : -1,
+                value: attrs.value || "",
+                disabled: Boolean(attrs.disabled),
+                readOnly: false,
+                offsetParent: {},
+                parentElement: null,
+                children: [],
+                childNodes: [],
+                _attrs: attrs,
+                _text: text,
+                _clicks: 0,
+                get textContent() {
+                    if (this.children.length === 0) return this._text;
+                    return this._text + this.children.map(c => c.textContent).join("");
+                },
+                getAttribute(k) {
+                    return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null;
+                },
+                getBoundingClientRect() {
+                    return this._rect || { top: 100, left: this._left || 100, width: 44, height: 48 };
+                },
+                focus() {},
+                click() { this._clicks++; },
+                addEventListener(type, fn) {
+                    if (!listeners[type]) listeners[type] = [];
+                    listeners[type].push(fn);
+                },
+                dispatchEvent(evt) {
+                    const list = listeners[evt.type] || [];
+                    for (const fn of list) fn({ target: this, ...evt });
+                    return true;
+                },
+                closest(sel) {
+                    let cur = this;
+                    while (cur) {
+                        if (matchesSimple(cur, sel)) return cur;
+                        cur = cur.parentElement;
+                    }
+                    return null;
+                },
+                querySelectorAll(sel) {
+                    const out = [];
+                    const walk = (n) => {
+                        for (const c of n.children) {
+                            if (matchesSimple(c, sel)) out.push(c);
+                            walk(c);
+                        }
+                    };
+                    walk(this);
+                    return out;
+                },
+                querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+            };
+            for (const c of children) {
+                c.parentElement = node;
+                node.children.push(c);
+                node.childNodes.push(c);
+            }
+            return node;
+        }
+
+        function createEnv(src, body, opts = {}) {
+            const storage = Object.assign({}, opts.storage || {});
+            const ctx = {
+                window: {
+                    location: Object.assign({
+                        href: "https://www.fiverr.com/mfa/generate",
+                        hostname: "www.fiverr.com",
+                        pathname: "/mfa/generate",
+                        search: "",
+                        hash: ""
+                    }, opts.location || {}),
+                    HTMLInputElement: { prototype: {} },
+                    getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+                    sessionStorage: {
+                        getItem: (k) => (k in storage ? storage[k] : null),
+                        setItem: (k, v) => { storage[k] = String(v); }
+                    }
+                },
+                document: {
+                    title: opts.title || "Fiverr - Freelance Services Marketplace",
+                    body,
+                    querySelectorAll: (s) => body.querySelectorAll(s),
+                    querySelector: (s) => body.querySelector(s),
+                    getElementById: (id) => body.querySelectorAll("*").find(e => e.id === id) || null
+                },
+                isDomainDisabled: () => false,
+                setTimeout: (fn) => fn(),
+                Event: function(t) { this.type = t; },
+                InputEvent: function(t, o) { this.type = t; this.data = o && o.data; },
+                KeyboardEvent: function(t, o) { this.type = t; this.key = o && o.key; },
+                ClipboardEvent: function(t, o) { this.type = t; this.clipboardData = o && o.clipboardData; },
+                DataTransfer: function() {
+                    const map = {};
+                    this.setData = (k, v) => { map[k] = v; };
+                    this.getData = (k) => map[k] || "";
+                },
+                console: { log() {}, warn() {}, error() {} },
+                URL
+            };
+            ctx.window.top = ctx.window;
+            ctx.window.self = ctx.window;
+            vm.createContext(ctx);
+            vm.runInContext(extractSsot(src), ctx);
+            return ctx;
+        }
+
+        function runTarget(src) {
+            // 1. Positive: Exact Fiverr /mfa/generate DOM (dW maxlength=6,6,6,6,6,1 + header search form + masked email)
+            const headerForm = makeNode("form", { class: "search-form", action: "/search/gigs" }, "", [
+                makeNode("input", { type: "search", placeholder: "What service are you looking for today?" })
+            ]);
+            const headerWrap = makeNode("header", {}, "", [headerForm]);
+            const dWInputs = [0, 1, 2, 3, 4, 5].map(i => {
+                const inp = makeNode("input", {
+                    type: "text",
+                    inputmode: "numeric",
+                    pattern: "[0-9]*",
+                    min: "0",
+                    max: "9",
+                    maxlength: i === 5 ? "1" : "6",
+                    class: "j8xsia1"
+                });
+                inp._left = 100 + i * 52;
+                return inp;
+            });
+            // Simulate Fiverr React dW onChange multi-char splitter (NO onPaste listener; closure captures state)
+            let dwState = ["", "", "", "", "", ""];
+            let dwChangeCalls = 0;
+            let dwSubmittedCode = "";
+            dWInputs.forEach((inp, idx) => {
+                inp.addEventListener("input", (e) => {
+                    const raw = String(e.target.value || "").slice(0, 6);
+                    if (!/^\d+$/.test(raw)) return;
+                    if (raw === dwState[idx] && raw.length === 1) return;
+                    dwChangeCalls++;
+                    const next = dwState.slice();
+                    if (raw.length > 1) {
+                        raw.split("").forEach((ch, off) => {
+                            if (idx + off < 6) next[idx + off] = ch;
+                        });
+                    } else {
+                        next[idx] = raw;
+                    }
+                    dwState = next;
+                    dWInputs.forEach((box, bi) => { box.value = dwState[bi]; });
+                    dwSubmittedCode = dwState.join("");
+                });
+            });
+            const resendBtn = makeNode("button", { type: "button", class: "resend-link" }, "Resend");
+            const submitBtn = makeNode("button", { type: "submit", class: "submit-btn" }, "Submit");
+            const mfaForm = makeNode("form", { class: "mfa-form", action: "/mfa/verify" }, "", [
+                makeNode("h1", {}, "Enter Your Verification Code"),
+                makeNode("p", {}, "We emailed the code to 1**********@g****.c**, check your inbox"),
+                makeNode("div", { class: "j8xsia0" }, "", dWInputs),
+                makeNode("p", {}, "Didn't get a code? ", [resendBtn]),
+                submitBtn
+            ]);
+            const fiverrBody = makeNode("body", {}, "", [headerWrap, mfaForm]);
+
+            // 1a. Without sessionStorage email
+            const envNoMem = createEnv(src, fiverrBody);
+            const diagNoMem = envNoMem.diagnosePageDom();
+            const queryMasked = envNoMem.buildApiQuery("fiverr.com", diagNoMem.detected_email, { strictAccount: true, allowExpired: false });
+            const initialErr = envNoMem.detectPageError();
+            const resendCtrl = envNoMem.findResendControl();
+            const fillOk = envNoMem.fillAndSubmit("221440", true, "743653", Date.now());
+
+            // 1b. With matching unmasked sessionStorage email
+            const envMatchMem = createEnv(src, fiverrBody, {
+                storage: { "spark_otp_last_email_fiverr.com": "123xxxxxxh@gmail.com" }
+            });
+            const resolvedMatch = envMatchMem.resolveDetectedPageEmail("fiverr.com");
+
+            // 1c. Adversarial: With MISMATCHED stale sessionStorage email (different account on same domain)
+            const envMismatchMem = createEnv(src, fiverrBody, {
+                storage: { "spark_otp_last_email_fiverr.com": "other.user@outlook.com" }
+            });
+            const resolvedMismatch = envMismatchMem.resolveDetectedPageEmail("fiverr.com");
+            const resendEmailMismatch = envMismatchMem.resolveResendEmail("fiverr.com", []);
+
+            // 1d. Positive: Bullet-masked email normalization (`1••••••••••@g••••.c••`)
+            const bulletBody = makeNode("body", {}, "", [
+                makeNode("div", {}, "", [
+                    makeNode("h1", {}, "Enter Your Verification Code"),
+                    makeNode("p", {}, "We emailed the code to 1••••••••••@g••••.c••, check your inbox"),
+                    makeNode("div", {}, "", [0, 1, 2, 3, 4, 5].map(i => makeNode("input", { type: "text", inputmode: "numeric" })))
+                ])
+            ]);
+            const envBullet = createEnv(src, bulletBody);
+            const diagBullet = envBullet.diagnosePageDom();
+
+            // 2. Positive: Fiverr subtitle + phone fallback mention must NOT be blocked by Gate C3
+            const fiverrWithFallbackBody = makeNode("body", {}, "", [
+                makeNode("form", { class: "mfa-form" }, "", [
+                    makeNode("h1", {}, "Enter Your Verification Code"),
+                    makeNode("p", {}, "We emailed the code to 1**********@g****.c**, check your inbox"),
+                    makeNode("div", {}, "", [0, 1, 2, 3, 4, 5].map(i => makeNode("input", { type: "text", maxlength: "1" }))),
+                    makeNode("p", {}, "Or verify your phone number via SMS instead")
+                ])
+            ]);
+            const diagEmailWithFallback = createEnv(src, fiverrWithFallbackBody).diagnosePageDom();
+
+            // 3. Positive: data-testid="otp-input-0".."5" (exposes & verifies L1974 filter fix)
+            const testIdBody = makeNode("body", {}, "", [
+                makeNode("div", {}, "", [
+                    makeNode("div", {}, "", [0, 1, 2, 3, 4, 5].map(i => makeNode("input", { type: "text", "data-testid": `otp-input-${i}` })))
+                ])
+            ]);
+            const diagTestId = createEnv(src, testIdBody, {
+                location: { href: "https://app.example.com/auth", hostname: "app.example.com", pathname: "/auth" }
+            }).diagnosePageDom();
+
+            // 4. Adversarial: SMS 6-box modal MUST stay blocked
+            const smsBody = makeNode("body", {}, "", [
+                makeNode("form", { class: "sms-verify" }, "", [
+                    makeNode("h1", {}, "Enter Your Verification Code"),
+                    makeNode("p", {}, "We sent an SMS verification code to +1 ***-***-4829"),
+                    makeNode("div", {}, "", [0, 1, 2, 3, 4, 5].map(i => makeNode("input", { type: "text", inputmode: "numeric", maxlength: i === 5 ? "1" : "6" })))
+                ])
+            ]);
+            const diagSms = createEnv(src, smsBody).diagnosePageDom();
+
+            // 5. Adversarial: Authenticator App / TOTP 6-box modal MUST stay blocked
+            const totpBody = makeNode("body", {}, "", [
+                makeNode("form", { class: "totp-verify" }, "", [
+                    makeNode("h1", {}, "Two-factor authentication"),
+                    makeNode("p", {}, "Enter the 6-digit code generated by your Google Authenticator app"),
+                    makeNode("div", {}, "", [0, 1, 2, 3, 4, 5].map(i => makeNode("input", { type: "text", inputmode: "numeric", maxlength: i === 5 ? "1" : "6" })))
+                ])
+            ]);
+            const diagTotp = createEnv(src, totpBody).diagnosePageDom();
+
+            // 6. Adversarial: Credit card checkout form MUST stay blocked
+            const cardBody = makeNode("body", {}, "", [
+                makeNode("form", { class: "checkout-form" }, "", [
+                    makeNode("h2", {}, "Credit/Debit card"),
+                    makeNode("input", { type: "text", autocomplete: "cc-number", placeholder: "Card number" }),
+                    makeNode("input", { type: "text", autocomplete: "cc-csc", maxlength: "4", placeholder: "Security code" })
+                ])
+            ]);
+            const diagCard = createEnv(src, cardBody, {
+                location: { href: "https://shop.example.com/checkout", hostname: "shop.example.com", pathname: "/checkout" }
+            }).diagnosePageDom();
+
+            // 7. Adversarial: 6 arbitrary numeric inputs on a non-verification form (filter/dimensions) MUST be ignored
+            const nonVerifyBody = makeNode("body", {}, "", [
+                makeNode("form", { class: "product-filters" }, "", [
+                    makeNode("h2", {}, "Filter Shipping Dimensions"),
+                    makeNode("div", { class: "dims-row" }, "", [
+                        makeNode("input", { type: "text", inputmode: "numeric", name: "min_width", placeholder: "Min width" }),
+                        makeNode("input", { type: "text", inputmode: "numeric", name: "max_width", placeholder: "Max width" }),
+                        makeNode("input", { type: "text", inputmode: "numeric", name: "min_height", placeholder: "Min height" }),
+                        makeNode("input", { type: "text", inputmode: "numeric", name: "max_height", placeholder: "Max height" }),
+                        makeNode("input", { type: "text", inputmode: "numeric", name: "min_weight", placeholder: "Min weight" }),
+                        makeNode("input", { type: "text", inputmode: "numeric", name: "max_weight", placeholder: "Max weight" })
+                    ])
+                ])
+            ]);
+            const diagNonVerify = createEnv(src, nonVerifyBody, {
+                location: { href: "https://shop.example.com/catalog/filter", hostname: "shop.example.com", pathname: "/catalog/filter" }
+            }).diagnosePageDom();
+
+            // 8. Adversarial: 6 unnamed numeric table cells on a non-verification page MUST also be ignored
+            const unnamedTableBody = makeNode("body", {}, "", [
+                makeNode("div", { class: "score-grid" }, "", [
+                    makeNode("h2", {}, "Weekly Sales Targets"),
+                    makeNode("div", { class: "cells" }, "", [0, 1, 2, 3, 4, 5].map(() => makeNode("input", { type: "text", inputmode: "numeric", maxlength: "6" })))
+                ])
+            ]);
+            const diagUnnamedTable = createEnv(src, unnamedTableBody, {
+                location: { href: "https://app.example.com/dashboard/targets", hostname: "app.example.com", pathname: "/dashboard/targets" }
+            }).diagnosePageDom();
+
+            return {
+                diagNoMem,
+                queryMasked,
+                initialHasError: initialErr.hasError,
+                resendText: resendCtrl ? resendCtrl.textContent : null,
+                fillOk,
+                dwValues: dWInputs.map(b => b.value),
+                dwSubmittedCode,
+                dwChangeCalls,
+                submitClicks: submitBtn._clicks,
+                resolvedMatch,
+                resolvedMismatch,
+                resendEmailMismatch,
+                diagBullet,
+                diagEmailWithFallback,
+                diagTestId,
+                diagSms,
+                diagTotp,
+                diagCard,
+                diagNonVerify,
+                diagUnnamedTable
+            };
+        }
+
+        console.log(JSON.stringify({ ext: runTarget(contentJs), user: runTarget(userJs) }));
+        """.replace("__CONTENT_JS__", json.dumps(content_js)).replace("__USER_JS__", json.dumps(user_js))
+
+        proc = subprocess.run(["node", "-e", js_code], capture_output=True, text=True, cwd=str(REPO_ROOT))
+        self.assertEqual(proc.returncode, 0, f"Node script failed: {proc.stderr}")
+        data = json.loads(proc.stdout)
+
+        for target in ("ext", "user"):
+            r = data[target]
+            # 1. Exact Fiverr /mfa/generate positive assertions
+            self.assertEqual(r["diagNoMem"]["otp_input_count"], 6, f"{target}: Fiverr dW 6-box inputs must be detected")
+            self.assertEqual(r["diagNoMem"]["page_channel"], "email_otp", target)
+            self.assertEqual(r["diagNoMem"]["detected_email"], "1**********@g****.c**", target)
+            self.assertIn("account=1**********%40g****.c**", r["queryMasked"], f"{target}: masked TLD * must be preserved in buildApiQuery")
+            self.assertIn("strict_account=1", r["queryMasked"], target)
+            self.assertFalse(r["initialHasError"], f"{target}: 'Didn't get a code? Resend' must not trigger error")
+            self.assertEqual(r["resendText"], "Resend", target)
+
+            # React dW atomic onChange-splitting fill
+            self.assertTrue(r["fillOk"], target)
+            self.assertEqual(r["dwValues"], ["2", "2", "1", "4", "4", "0"], f"{target}: all 6 dW boxes must be populated cleanly")
+            self.assertEqual(r["dwSubmittedCode"], "221440", target)
+            self.assertEqual(r["dwChangeCalls"], 1, f"{target}: multi-char onChange split should populate atomically in 1 update")
+            self.assertEqual(r["submitClicks"], 1, f"{target}: Submit button must be clicked once")
+
+            # Masked vs sessionStorage reconciliation
+            self.assertEqual(r["resolvedMatch"], "123xxxxxxh@gmail.com", f"{target}: matching unmasked sessionStorage email must win")
+            self.assertEqual(r["resolvedMismatch"], "1**********@g****.c**", f"{target}: mismatched stale sessionStorage email must NOT override page masked email")
+            self.assertEqual(r["resendEmailMismatch"], "", f"{target}: resolveResendEmail must never return masked email or mismatched stale email")
+
+            # Bullet-masked + plain underline numeric inputs (no maxlength, no form)
+            self.assertEqual(r["diagBullet"]["otp_input_count"], 6, f"{target}: plain 6 numeric underline boxes must be detected")
+            self.assertEqual(r["diagBullet"]["detected_email"], "1**********@g****.c**", f"{target}: bullet mask must normalize to *")
+
+            # Fiverr email subtitle + phone fallback mention
+            self.assertEqual(r["diagEmailWithFallback"]["otp_input_count"], 6, f"{target}: 'We emailed the code to ... check your inbox' must protect against Gate C3")
+            self.assertEqual(r["diagEmailWithFallback"]["page_channel"], "email_otp", target)
+
+            # data-testid="otp-input-*" filter bug fix
+            self.assertEqual(r["diagTestId"]["otp_input_count"], 6, f"{target}: data-testid*=otp inputs must not be dropped by el.id filter")
+
+            # Adversarial checks (MUST stay blocked / ignored)
+            self.assertEqual(r["diagSms"]["otp_input_count"], 0, f"{target}: SMS 6-box modal must remain blocked")
+            self.assertEqual(r["diagSms"]["page_channel"], "sms_only_blocked", target)
+            self.assertEqual(r["diagTotp"]["otp_input_count"], 0, f"{target}: Authenticator App 6-box modal must remain blocked")
+            self.assertEqual(r["diagTotp"]["page_channel"], "authenticator_app_blocked", target)
+            self.assertEqual(r["diagCard"]["otp_input_count"], 0, f"{target}: Credit card form must remain blocked")
+            self.assertEqual(r["diagCard"]["page_channel"], "card_payment_blocked", target)
+            self.assertEqual(r["diagNonVerify"]["otp_input_count"], 0, f"{target}: 6 numeric filter inputs on non-verification form must be ignored")
+            self.assertEqual(r["diagNonVerify"]["page_channel"], "none", target)
+            self.assertEqual(r["diagUnnamedTable"]["otp_input_count"], 0, f"{target}: 6 unnamed numeric inputs on non-verification dashboard must be ignored")
+            self.assertEqual(r["diagUnnamedTable"]["page_channel"], "none", target)
+
+
 if __name__ == "__main__":
     unittest.main()
 

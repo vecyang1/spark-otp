@@ -230,13 +230,15 @@ class SparkClient:
                         rec_a.address as recipient_email,
                         s.subject as subject,
                         sum_t.summary as body,
-                        m.date_received as received_ts
+                        m.date_received as received_ts,
+                        mb.url as mailbox_url
                     FROM messages m
                     LEFT JOIN addresses a ON m.sender = a.ROWID
                     LEFT JOIN subjects s ON m.subject = s.ROWID
                     LEFT JOIN summaries sum_t ON m.summary = sum_t.ROWID
                     LEFT JOIN recipients r ON r.message = m.ROWID AND r.type = 0
                     LEFT JOIN addresses rec_a ON r.address = rec_a.ROWID
+                    LEFT JOIN mailboxes mb ON m.mailbox = mb.ROWID
                     WHERE m.date_received >= ? AND m.date_received <= ?
                     ORDER BY m.date_received DESC
                     LIMIT 80
@@ -276,7 +278,7 @@ class SparkClient:
 
         first_expired_otp: Optional[OTPResult] = None
 
-        for pk, sender, s_name, recipient, subject, body, received_ts in rows:
+        for pk, sender, s_name, recipient, subject, body, received_ts, mailbox_url in rows:
             if exclude_msg_ids_set and str(pk) in exclude_msg_ids_set:
                 continue
             if since_time is not None and received_ts < since_time:
@@ -338,7 +340,12 @@ class SparkClient:
                     domain_ok = domain_matches(domain, None, None, sender, subject, body, brand_hint=brand_hint)
 
             if intent_match and domain_ok:
-                full_body = self._find_emlx_for_message(db_path, pk)
+                row_age = current_time.timestamp() - received_ts
+                rule_ttl_cap = max((r.default_ttl_seconds for r in matching_rules), default=max_age)
+                can_still_be_valid = row_age <= max(max_age, rule_ttl_cap, 3600)
+                if not can_still_be_valid and not (include_expired and first_expired_otp is None):
+                    continue
+                full_body = self._find_emlx_for_message(db_path, pk, mailbox_url=mailbox_url)
                 if full_body and full_body != body:
                     full_thread_text = f"ID: {pk}\nSubject: {subject}\nFrom: {sender}\nTo: {recipient}\nDate: {dt_str}\n\n{full_body}\n"
                     res_full = extract_otp_from_thread(
@@ -374,15 +381,63 @@ class SparkClient:
 
         return None
 
-    def _find_emlx_for_message(self, db_path: Path, message_id: int) -> Optional[str]:
+    def _find_emlx_for_message(
+        self,
+        db_path: Path,
+        message_id: int,
+        mailbox_url: Optional[str] = None,
+    ) -> Optional[str]:
         """Locate .emlx file corresponding to Apple Mail message ROWID and return body text."""
         try:
+            from urllib.parse import urlparse, unquote
+
             if db_path.parent.name == "MailData":
                 mail_v_dir = db_path.parent.parent
             else:
                 mail_v_dir = db_path.parent
-            pattern = str(mail_v_dir / "**" / f"{message_id}*.emlx")
-            matches = glob.glob(pattern, recursive=True)
+
+            if not mailbox_url and db_path.is_file():
+                try:
+                    uri = f"file:{db_path.resolve()}?mode=ro"
+                    with sqlite3.connect(uri, uri=True, timeout=1.0) as conn:
+                        row = conn.execute(
+                            "SELECT mb.url FROM messages m LEFT JOIN mailboxes mb ON m.mailbox = mb.ROWID "
+                            "WHERE m.ROWID = ? LIMIT 1;",
+                            (int(message_id),),
+                        ).fetchone()
+                        if row and row[0]:
+                            mailbox_url = row[0]
+                except Exception:
+                    pass
+
+            matches: List[str] = []
+            if mailbox_url:
+                parsed = urlparse(mailbox_url)
+                uuid_part = unquote(parsed.netloc or "").strip()
+                mbox_parts = [p + ".mbox" for p in unquote(parsed.path or "").strip("/").split("/") if p]
+                if uuid_part and mbox_parts:
+                    mbox_dir = mail_v_dir / uuid_part
+                    for part in mbox_parts:
+                        mbox_dir = mbox_dir / part
+                    escaped_mbox = glob.escape(str(mbox_dir))
+                    rev_digits = list(reversed(str(int(message_id) // 1000))) if int(message_id) >= 1000 else []
+                    direct_patterns = []
+                    if rev_digits:
+                        direct_patterns.append(os.path.join(escaped_mbox, "*", "Data", *rev_digits, "Messages", f"{message_id}*.emlx"))
+                        direct_patterns.append(os.path.join(escaped_mbox, "Data", *rev_digits, "Messages", f"{message_id}*.emlx"))
+                    else:
+                        direct_patterns.append(os.path.join(escaped_mbox, "*", "Data", "Messages", f"{message_id}*.emlx"))
+                        direct_patterns.append(os.path.join(escaped_mbox, "Data", "Messages", f"{message_id}*.emlx"))
+                    for pat in direct_patterns:
+                        matches = glob.glob(pat)
+                        if matches:
+                            break
+                    if not matches and mbox_dir.exists():
+                        matches = glob.glob(os.path.join(escaped_mbox, "**", f"{message_id}*.emlx"), recursive=True)
+
+            if not matches:
+                pattern = os.path.join(glob.escape(str(mail_v_dir)), "**", f"{message_id}*.emlx")
+                matches = glob.glob(pattern, recursive=True)
             if not matches:
                 return None
             emlx_file = matches[0]
@@ -417,8 +472,12 @@ class SparkClient:
                 return "\n\n".join(plain_parts).strip()
             elif html_parts:
                 raw_html = "\n\n".join(html_parts)
-                clean_text = re.sub(r"<[^>]+>", " ", raw_html)
-                return re.sub(r"\s+", " ", clean_text).strip()
+                cleaned = _strip_html_body(raw_html)
+                if cleaned == raw_html and "<" in raw_html:
+                    cleaned = re.sub(r"<[^>]+>", " ", raw_html)
+                    cleaned = "\n".join(re.sub(r"[ \t]+", " ", ln).strip() for ln in cleaned.splitlines())
+                    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+                return cleaned
         except Exception:
             pass
         return None
@@ -1401,30 +1460,35 @@ process.stdout.write(JSON.stringify(res));
                 conn = sqlite3.connect(uri, uri=True, timeout=2.0)
                 try:
                     cur = conn.cursor()
+                    # Single bounded index-order scan via `messages_index_received_date` (avoids multi-GB
+                    # full-table `LIKE '%term%'` scans and temp B-tree sorts while covering recent days of mail).
                     cur.execute(
                         "SELECT pk, accountPk, receivedDate, messageFrom, messageTo, subject, shortBody "
-                        "FROM messages ORDER BY receivedDate DESC, pk DESC LIMIT 20;"
+                        "FROM messages ORDER BY receivedDate DESC LIMIT 800;"
                     )
-                    recent_rows = cur.fetchall()
+                    scanned_rows = cur.fetchall()
+                    recent_rows = scanned_rows[:20]
                     target_rows = []
                     if domain or brand_hint:
                         search_terms = []
                         if domain:
-                            search_terms.append(domain)
+                            search_terms.append(domain.lower())
                             for tok in get_domain_tokens(domain):
-                                if len(tok) >= 4 and tok not in search_terms:
-                                    search_terms.append(tok)
+                                tok_l = tok.lower()
+                                if len(tok_l) >= 4 and tok_l not in search_terms:
+                                    search_terms.append(tok_l)
                         for tok in extract_brand_hint_tokens(brand_hint):
-                            if len(tok) >= 4 and tok not in search_terms:
-                                search_terms.append(tok)
-                        for term in search_terms[:5]:
-                            cur.execute(
-                                "SELECT pk, accountPk, receivedDate, messageFrom, messageTo, subject, shortBody "
-                                "FROM messages WHERE subject LIKE ? OR shortBody LIKE ? OR messageFrom LIKE ? "
-                                "ORDER BY receivedDate DESC, pk DESC LIMIT 10;",
-                                (f"%{term}%", f"%{term}%", f"%{term}%")
-                            )
-                            target_rows.extend(cur.fetchall())
+                            tok_l = tok.lower()
+                            if len(tok_l) >= 4 and tok_l not in search_terms:
+                                search_terms.append(tok_l)
+                        terms = search_terms[:5]
+                        if terms:
+                            for r in scanned_rows:
+                                haystack = f"{r[5] or ''}\n{r[6] or ''}\n{r[3] or ''}".lower()
+                                if any(t in haystack for t in terms):
+                                    target_rows.append(r)
+                                    if len(target_rows) >= 20:
+                                        break
 
                     seen_pks = set()
                     rows = []
@@ -1433,6 +1497,8 @@ process.stdout.write(JSON.stringify(res));
                             seen_pks.add(r[0])
                             rows.append(r)
                     rows.sort(key=lambda r: (r[2] or 0, r[0] or 0), reverse=True)
+                    cli_full_fetches = 0
+                    max_cli_full_fetches = 2
                     for pk, acc_pk, rec_date, msg_from, msg_to, subj, short_b in rows:
                         msg_from = msg_from or ""
                         msg_to = msg_to or ""
@@ -1514,17 +1580,32 @@ process.stdout.write(JSON.stringify(res));
                                     if otp_cand_cb and otp_cand_cb.callback_url:
                                         otp_cand = otp_cand_cb
                         elif not otp_cand and (matched_rule or domain_match):
-                            full_t = self.fetch_thread(str(pk))
-                            if full_t:
-                                otp_cand = extract_otp_from_thread(
-                                    thread_text=full_t,
-                                    domain_filter=domain,
-                                    rules=config.rules,
-                                    now=current_time,
-                                    max_age_seconds=diag_max_age,
-                                    allow_expired=True,
-                                    brand_hint=brand_hint,
-                                )
+                            has_local_intent = bool(
+                                matched_rule
+                                or OTP_INTENT_PATTERN.search(subj)
+                                or OTP_INTENT_PATTERN.search(short_b)
+                            )
+                            has_alert_or_padding = bool(
+                                SECURITY_LOGIN_ALERT_SUBJECT_RE.search(subj)
+                                or has_preheader_padding(short_b)
+                            )
+                            if has_local_intent or has_alert_or_padding:
+                                has_cached_html = bool(self._get_html_body_from_cache_sqlite(str(pk)))
+                                is_recent_for_cli = age_secs <= 86400 or allow_expired
+                                if has_cached_html or (is_recent_for_cli and cli_full_fetches < max_cli_full_fetches):
+                                    if not has_cached_html:
+                                        cli_full_fetches += 1
+                                    full_t = self.fetch_thread(str(pk))
+                                    if full_t:
+                                        otp_cand = extract_otp_from_thread(
+                                            thread_text=full_t,
+                                            domain_filter=domain,
+                                            rules=config.rules,
+                                            now=current_time,
+                                            max_age_seconds=diag_max_age,
+                                            allow_expired=True,
+                                            brand_hint=brand_hint,
+                                        )
 
                         if otp_cand:
                             if not matched_rule or matched_rule in ("generic_otp", "universal"):

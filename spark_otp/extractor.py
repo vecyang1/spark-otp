@@ -43,7 +43,8 @@ COMMON_SERVICE_SUBDOMAINS = {
     "mailer", "mx", "smtp", "api", "status", "legal", "terms", "privacy",
     "link", "click", "track", "go", "app", "auth", "login", "portal", "secure",
     "accounts", "account", "signup", "register", "signin", "member", "members",
-    "console", "dash", "dashboard", "sso", "id"
+    "console", "dash", "dashboard", "sso", "id",
+    "e", "em", "m", "notify", "notifications",
 }
 
 KNOWN_EMAIL_TLDS = {
@@ -525,6 +526,9 @@ def sanitize_account_email(account: Optional[str]) -> Optional[str]:
     if "@" not in raw:
         return raw
 
+    # Normalize common bullet/asterisk masking characters used by MFA pages (e.g. `1••••@g••••.c••`)
+    raw = re.sub(r"[•●∗]", "*", raw)
+
     # Extract the first email-like token if surrounded by prose/whitespace
     email_tok_match = re.search(r"[^\s<>\"',;()]+@[^\s<>\"',;()]+", raw)
     if email_tok_match:
@@ -558,14 +562,23 @@ def sanitize_account_email(account: Optional[str]) -> Optional[str]:
     if len(labels) >= 3:
         for idx in range(len(labels) - 2, 0, -1):
             anchor = labels[idx].lower()
-            if anchor in KNOWN_EMAIL_TLDS:
+            if anchor in KNOWN_EMAIL_TLDS or "*" in anchor:
                 trailing = labels[idx + 1:]
                 if trailing and all(_is_dot_glued_ui_label(t) for t in trailing):
                     labels = labels[: idx + 1]
                     break
 
     tld_raw = labels[-1]
-    if not tld_raw.lower().startswith("xn--"):
+    if "*" in tld_raw:
+        # Preserve masked TLD wildcards (e.g. `1**********@g****.c**`) while stripping any non-email noise or glued UI suffix
+        tld_raw = re.sub(r"[^A-Za-z*]+.*$", "", tld_raw)
+        masked_glue = re.match(r"^([A-Za-z]*\*+)([A-Z][A-Za-z]*)$", tld_raw)
+        if masked_glue and any(masked_glue.group(2).lower().startswith(w) for w in GLUED_EMAIL_SUFFIX_PREFIXES):
+            tld_raw = masked_glue.group(1)
+        if not tld_raw:
+            return f"{local.lower()}@{domain_raw.lower()}"
+        tld_clean = tld_raw.lower()
+    elif not tld_raw.lower().startswith("xn--"):
         # Strip any trailing digits or symbols glued onto the TLD (e.g. '.com' + '123')
         tld_raw = re.sub(r"[^A-Za-z]+.*$", "", tld_raw)
         if not tld_raw:
@@ -592,8 +605,43 @@ def sanitize_account_email(account: Optional[str]) -> Optional[str]:
     clean_domain_str = ".".join([lbl.lower() for lbl in labels[:-1]] + [tld_clean.lower()])
     return f"{local.lower()}@{clean_domain_str}"
 
+def _masked_segment_matches(value: str, masked_pattern: str, disallow_char: str) -> bool:
+    """Match an unmasked email segment against a `*`-masked pattern with flexible `*+` length."""
+    if not value or not masked_pattern:
+        return False
+    if "*" not in masked_pattern:
+        return value == masked_pattern
+    parts = re.split(r"\*+", masked_pattern)
+    non_star_len = sum(len(p) for p in parts)
+    # Require at least one masked character when only a single literal anchor char is visible
+    # (prevents `1**********` from matching bare `1` or `g****` from matching `g`)
+    if non_star_len <= 1 and len(value) <= non_star_len:
+        return False
+    wildcard = f"[^{re.escape(disallow_char)}]*"
+    regex = "^" + wildcard.join(re.escape(p) for p in parts) + "$"
+    return bool(re.match(regex, value))
+
+def _masked_email_matches(rec_email: str, masked_acc: str) -> bool:
+    """Match a real email address against a masked pattern like `1**********@g****.c**`."""
+    if "@" not in rec_email or "@" not in masked_acc:
+        return False
+    m_local, m_domain = masked_acc.rsplit("@", 1)
+    r_local, r_domain = rec_email.rsplit("@", 1)
+    if not m_local or not m_domain or not r_local or not r_domain:
+        return False
+    # Anti-overly-loose guard: require at least one alphanumeric anchor in both local and domain
+    if not any(c.isalnum() for c in m_local) or not any(c.isalnum() for c in m_domain):
+        return False
+    if not _masked_segment_matches(r_local, m_local, "@"):
+        return False
+    m_labels = [lbl for lbl in m_domain.split(".") if lbl]
+    r_labels = [lbl for lbl in r_domain.split(".") if lbl]
+    if len(m_labels) < 2 or len(m_labels) != len(r_labels):
+        return False
+    return all(_masked_segment_matches(r_lbl, m_lbl, ".") for r_lbl, m_lbl in zip(r_labels, m_labels))
+
 def recipient_matches_account(recipient: Optional[str], account: Optional[str]) -> bool:
-    """Boundary-aware check that an email recipient header matches the sanitized requested account."""
+    """Boundary-aware check that an email recipient header matches the sanitized requested account (including `*`-masked emails)."""
     acc_clean = sanitize_account_email(account)
     if not acc_clean or not recipient:
         return False
@@ -602,6 +650,9 @@ def recipient_matches_account(recipient: Optional[str], account: Optional[str]) 
     if not rec_lower:
         return False
     if "@" in acc_lower:
+        if "*" in acc_lower:
+            rec_emails = re.findall(r"[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}", rec_lower)
+            return any(_masked_email_matches(rec_email, acc_lower) for rec_email in rec_emails)
         return bool(re.search(r"(?<![a-z0-9._%+-])" + re.escape(acc_lower) + r"(?![a-z0-9._%+-])", rec_lower))
     return acc_lower in rec_lower
 
@@ -1265,8 +1316,8 @@ def extract_universal_otp(
         r"(?i)(?:^|[\r\n])\s*(?:\[[^\]]*\]\s*)?([0-9]{4,8})\s+(?:is\s+your|is\s+the|is)\b",
         # Subject email or device verification/authentication code (e.g. "Email verification code: 861326", "Your SiteGround authentication code: 648551")
         r"(?i)(?:email\s+|device\s+)?(?:verification|authentication|login|security|access|confirmation)\s*code\s*[:#：]\s*([0-9]{4,8})(?!\d)",
-        # "Use the code below to authenticate / verify:" multiline block
-        r"(?i)use\s+the\s+code\s+below\s+to\s+(?:authenticate|verify|log\s*in|sign\s*in)\s*[:#：]?[\s\r\n]+(?:\*\*\s*)?([0-9]{4,8})(?!\d)",
+        # "Use the code below / Use this code to authenticate / verify / log in:" single-line or multiline block
+        r"(?i)use\s+(?:the|this)\s+(?:(?:verification|login|security|authentication)\s+)?code(?:\s+below)?\s+to\s+(?:authenticate|verify|log\s*in|sign\s*in)\s*[:#：]?[\s\r\n]+(?:\*\*\s*)?([0-9]{4,8})(?!\d)",
         # Standard keyword proximity (multilingual)
         r"(?i)(?:"
         r"verification\s*code|verify|security\s*code|login\s*code|access\s*code|"
