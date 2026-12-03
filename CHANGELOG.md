@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Spaceship Email 2FA Rule & Universal Standalone Alphanumeric/Hex OTP Extraction (`spark_otp/config.py`, `spark_otp/extractor.py`)**:
-  - Added dedicated `spaceship_auth` rule (`alert@spaceship.com` / `@spaceship.com`, 30-minute TTL) handling both `Security alert: New device or new location login attempt` and `Important action required: Please verify account` emails with 6-character lowercase hex OTP codes (e.g. `62c2fe`, `c16fae`, `723204`, including rare all-hex-letter codes).
+  - Added dedicated `spaceship_auth` rule (`spaceship.com` sender rule, 30-minute TTL) handling both `Security alert: New device or new location login attempt` and `Important action required: Please verify account` emails with 6-character lowercase hex OTP codes (e.g. `62c2fe`, `c16fae`, `723204`, including rare all-hex-letter codes).
   - Added universal standalone mixed alphanumeric/hex OTP line extraction (`_extract_standalone_alnum_otp()`) gated by explicit OTP prompt / expiry cues on adjacent lines and non-auth label guards (username, order, version, timestamp rejection).
   - Extended `detect_ttl()` to parse spelled-out English durations (`thirty minutes`, `fifteen minutes`, `one hour`, `an hour`, optional `in`/`after`).
 

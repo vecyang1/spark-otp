@@ -1748,12 +1748,12 @@ Please contact support if you did not request this change.
 
         # Negative / adversarial mismatch cases
         self.assertFalse(recipient_matches_account("ytestmail0@gmail.com", "1**********@g****.c**"))
-        self.assertFalse(recipient_matches_account("123xxxxxxh@yahoo.com", "1**********@g****.c**"))
-        self.assertFalse(recipient_matches_account("123xxxxxxh@gmail.org", "1**********@g****.c**"))
-        self.assertFalse(recipient_matches_account("123xxxxxxh@g.evil.com", "1**********@g****.c**"))
+        self.assertFalse(recipient_matches_account("123xxxxxxh@example.org", "1**********@g****.c**"))
+        self.assertFalse(recipient_matches_account("123xxxxxxh@gmail.example", "1**********@g****.c**"))
+        self.assertFalse(recipient_matches_account("123xxxxxxh@g.bad.example.com", "1**********@g****.c**"))
         self.assertFalse(recipient_matches_account("1@gmail.com", "1**********@g****.c**"))
         self.assertFalse(recipient_matches_account("b123@gmail.com", "a***@gmail.com"))
-        self.assertFalse(recipient_matches_account("a123@yahoo.com", "a***@gmail.com"))
+        self.assertFalse(recipient_matches_account("a123@example.org", "a***@gmail.com"))
         self.assertFalse(recipient_matches_account("alex@gmail.com", "a***e@gmail.com"))
         # Wildcard-only local or domain must NEVER match
         self.assertFalse(recipient_matches_account("alice@gmail.com", "***@gmail.com"))

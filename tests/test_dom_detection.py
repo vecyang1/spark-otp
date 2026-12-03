@@ -3865,7 +3865,7 @@ class TestFiverrMfaAndSegmentedDetection(unittest.TestCase):
 
             // 1c. Adversarial: With MISMATCHED stale sessionStorage email (different account on same domain)
             const envMismatchMem = createEnv(src, fiverrBody, {
-                storage: { "spark_otp_last_email_fiverr.com": "other.user@outlook.com" }
+                storage: { "spark_otp_last_email_fiverr.com": "other.user@example.org" }
             });
             const resolvedMismatch = envMismatchMem.resolveDetectedPageEmail("fiverr.com");
             const resendEmailMismatch = envMismatchMem.resolveResendEmail("fiverr.com", []);
