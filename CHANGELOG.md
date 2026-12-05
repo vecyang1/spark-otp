@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed & Hardened
+- **macOS TCC Non-Blocking Guard & Daemon Health/Recovery (`spark_otp/spark_client.py`, `spark_otp/server.py`, `scripts/manage_daemon.sh`)**:
+  - Added silent `TCC.db` Full Disk Access preflight (`_has_silent_full_disk_access()`, `_is_macos_tcc_protected_path()`) so LaunchAgent background daemons without FDA skip probing `~/Library/Mail`, `~/Library/Containers/`, and `~/Library/Group Containers/` instead of blocking `os.access()` inside macOS `UserNotificationCenter` TCC modals (`SPARK_OTP_SKIP_TCC_GUARD=1` escape hatch).
+  - Updated `OTPRequestHandler.handle_health()` in `spark_otp/server.py` to serialize the JSON payload before emitting HTTP `200` headers, preventing half-open `0`-byte responses.
+  - Added `--max-time 3` to all `curl` health probes in `scripts/manage_daemon.sh`, stale port-`9428` listener cleanup before `start`, and automatic `LaunchAgent` unload + `nohup` background daemon fallback when macOS `launchd` hits `EINTR` (`Interrupted system call` on `./` TCC) during unattended runs; added `test_tcc_guard_skips_macos_mail_dir_without_fda` in `tests/test_apple_mail_fastpath.py`.
+
 ## [1.7.4] - 2026-11-27
 
 ### Added
