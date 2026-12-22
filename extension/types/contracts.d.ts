@@ -161,6 +161,7 @@ export interface RaceGuardReport {
 export interface PageDiagnosisReport {
   domain: string;
   frame_host: string;
+  domain_source?: string;
   is_iframe: boolean;
   domain_disabled: boolean;
   email_only_mode: boolean;

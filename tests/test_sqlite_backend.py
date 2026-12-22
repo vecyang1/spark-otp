@@ -902,6 +902,83 @@ Date: {dt_str}
         like_queries = [q for q in executed_sql if "LIKE" in q.upper()]
         self.assertEqual(like_queries, [], f"diagnose() must not execute full-table LIKE scans: {like_queries}")
 
+    def test_hosted_idp_diagnose_parity_with_get_latest_otp(self):
+        """
+        Bare hosted-IdP diagnose() must never mark an unrelated email VALID_ACTIVE when
+        get_latest_otp() returns None, and full Auth0 redirect_uri URLs must resolve cleanly.
+        """
+        import sqlite3
+        import tempfile
+        from datetime import datetime
+        from pathlib import Path
+        from spark_otp.spark_client import SparkClient
+
+        now = datetime(2026, 12, 22, 18, 0, 0)
+        ts = int(now.timestamp()) - 90
+        with tempfile.TemporaryDirectory() as td:
+            db_path = Path(td) / "messages.sqlite"
+            cache_path = Path(td) / "cache.sqlite"
+            conn = sqlite3.connect(str(db_path))
+            conn.execute(
+                "CREATE TABLE messages (pk INTEGER PRIMARY KEY, accountPk INTEGER, receivedDate REAL, "
+                "messageFrom TEXT, messageTo TEXT, subject TEXT, shortBody TEXT, unseen INTEGER)"
+            )
+            conn.execute(
+                "INSERT INTO messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    8001, 1, ts,
+                    "ExampleApp <hello@example.org>",
+                    "alex.turner@example.com",
+                    "Your ExampleApp Login Code",
+                    "Your login code is: 303063 Thanks! ExampleApp",
+                    1,
+                ),
+            )
+            conn.commit()
+            conn.close()
+
+            cconn = sqlite3.connect(str(cache_path))
+            cconn.execute("CREATE TABLE messageBodyHtml (messagePk INTEGER PRIMARY KEY, data BLOB)")
+            cconn.execute(
+                "INSERT INTO messageBodyHtml (messagePk, data) VALUES (?, ?)",
+                (
+                    8001,
+                    (
+                        "<style>@font-face{src:url(https://cdn.auth0.com/fonts/f.eot)}</style>"
+                        "<p>Your login code is: <b>303063</b></p>"
+                    ).encode("utf-8"),
+                ),
+            )
+            cconn.commit()
+            cconn.close()
+
+            client = SparkClient(
+                spark_bin="/usr/bin/false",
+                sqlite_path=str(db_path),
+                apple_mail_path="disabled",
+            )
+
+            # Bare hosted-IdP host: get_latest_otp() is None AND diagnose() agrees (DOMAIN_MISMATCH)
+            self.assertIsNone(client.get_latest_otp(domain="tenant.us.auth0.com", account="alex.turner@example.com", now=now))
+            diag_bare = client.diagnose(target="tenant.us.auth0.com", account="alex.turner@example.com", allow_expired=True, now=now)
+            self.assertIsNone(diag_bare["resolved_otp"])
+            self.assertEqual(diag_bare["candidates"][0]["status"], "DOMAIN_MISMATCH")
+            self.assertIn("redirect_uri", diag_bare["recommendation"])
+
+            # Full Auth0 login URL with redirect_uri: both resolve 303063 for app.example.org
+            full_url = (
+                "https://tenant.us.auth0.com/login?state=abc"
+                "&redirect_uri=https%3A%2F%2Fapp.example.org%2Fauth%2Fsigned-in%2F"
+            )
+            otp = client.get_latest_otp(domain=full_url, account="alex.turner@example.com", now=now)
+            self.assertIsNotNone(otp)
+            self.assertEqual(otp.code, "303063")
+            diag_full = client.diagnose(target=full_url, account="alex.turner@example.com", allow_expired=True, now=now)
+            self.assertIsNotNone(diag_full["resolved_otp"])
+            self.assertEqual(diag_full["resolved_otp"]["code"], "303063")
+            self.assertEqual(diag_full["query"]["domain"], "app.example.org")
+            self.assertEqual(diag_full["candidates"][0]["status"], "VALID_ACTIVE")
+
 if __name__ == "__main__":
     unittest.main()
 

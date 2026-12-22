@@ -248,6 +248,17 @@ class TestAppleMailFastPath(unittest.TestCase):
         )
         self.assertIsNone(res_bad)
 
+    def test_tcc_guard_skips_macos_mail_dir_without_fda(self):
+        """macOS LaunchAgent daemons without FDA must skip ~/Library/Mail to avoid blocking TCC modals."""
+        from unittest import mock
+
+        client = SparkClient(spark_bin="disabled", sqlite_path="disabled", apple_mail_path="auto")
+        with mock.patch("spark_otp.spark_client.sys.platform", "darwin"), \
+             mock.patch.object(SparkClient, "_has_silent_full_disk_access", return_value=False), \
+             mock.patch("spark_otp.spark_client.os.access") as mock_access:
+            self.assertIsNone(client._find_apple_mail_sqlite_db())
+            mock_access.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

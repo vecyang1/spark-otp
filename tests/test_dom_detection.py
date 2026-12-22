@@ -4041,6 +4041,518 @@ class TestFiverrMfaAndSegmentedDetection(unittest.TestCase):
             self.assertEqual(r["diagUnnamedTable"]["page_channel"], "none", target)
 
 
+class TestAuth0LockAndHostedIdpDetection(unittest.TestCase):
+    """
+    Two-sided verification for Auth0 Lock v11.29 passwordless email/SMS (`vcode`)
+    and hosted OAuth/IdP target domain resolution (`redirect_uri` / `document.referrer`).
+    """
+
+    def test_auth0_lock_vcode_and_hosted_idp_positive_and_adversarial_parity(self):
+        content_js = (REPO_ROOT / "extension" / "content.js").read_text(encoding="utf-8")
+        user_js = (REPO_ROOT / "userscript" / "spark-otp.user.js").read_text(encoding="utf-8")
+
+        js_code = r"""
+        const vm = require("vm");
+        const contentJs = __CONTENT_JS__;
+        const userJs = __USER_JS__;
+
+        function extractSsot(src) {
+            const s = "// === BEGIN CORE DOM DETECTION ENGINE (SSOT) ===";
+            const e = "// === END CORE DOM DETECTION ENGINE (SSOT) ===";
+            const si = src.indexOf(s);
+            const ei = src.indexOf(e);
+            if (si === -1 || ei === -1) throw new Error("SSOT markers missing");
+            return src.slice(si, ei + e.length);
+        }
+
+        function matchesOne(el, raw) {
+            const s = raw.trim();
+            if (!s) return false;
+            const parts = s.match(/^[a-z0-9_-]+|\[[^\]]+\]|\.[a-z0-9_-]+|#[a-z0-9_-]+|:not\([^)]+\)/gi);
+            if (!parts) return false;
+            for (const p of parts) {
+                if (p.startsWith(":not(")) {
+                    if (matchesOne(el, p.slice(5, -1))) return false;
+                } else if (p.startsWith("[")) {
+                    const m = p.match(/^\[([^\]=*^$]+)(?:(\*?=)"([^"]*)"(\s+i)?)?\]$/i);
+                    if (!m) return false;
+                    const [, attr, op, val, ci] = m;
+                    const actual = el.getAttribute(attr);
+                    if (!op) { if (actual === null) return false; }
+                    else if (op === "=") {
+                        if (actual === null) return false;
+                        if (ci ? actual.toLowerCase() !== val.toLowerCase() : actual !== val) return false;
+                    } else if (op === "*=") {
+                        if (actual === null) return false;
+                        if (ci ? !actual.toLowerCase().includes(val.toLowerCase()) : !actual.includes(val)) return false;
+                    }
+                } else if (p.startsWith(".")) {
+                    if (!(el.className || "").split(/\s+/).includes(p.slice(1))) return false;
+                } else if (p.startsWith("#")) {
+                    if (el.id !== p.slice(1)) return false;
+                } else {
+                    if (el.tagName.toLowerCase() !== p.toLowerCase()) return false;
+                }
+            }
+            return true;
+        }
+
+        function matchesSimple(el, sel) {
+            return sel.split(",").some(part => matchesOne(el, part));
+        }
+
+        function makeNode(tag, attrs = {}, text = "", children = []) {
+            const node = {
+                tagName: tag.toUpperCase(),
+                nodeType: 1,
+                type: attrs.type || "",
+                name: attrs.name || "",
+                id: attrs.id || "",
+                placeholder: attrs.placeholder || "",
+                autocomplete: attrs.autocomplete || "",
+                className: attrs.class || "",
+                href: attrs.href || "",
+                maxLength: attrs.maxlength !== undefined ? parseInt(attrs.maxlength, 10) : -1,
+                value: attrs.value || "",
+                disabled: Boolean(attrs.disabled),
+                readOnly: false,
+                offsetParent: {},
+                parentElement: null,
+                children: [],
+                childNodes: [],
+                _attrs: attrs,
+                _text: text,
+                _clicks: 0,
+                get textContent() {
+                    if (this.children.length === 0) return this._text;
+                    return this._text + this.children.map(c => c.textContent).join("");
+                },
+                getAttribute(k) {
+                    return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null;
+                },
+                getBoundingClientRect() {
+                    return { top: 100, left: 100, width: 220, height: 40 };
+                },
+                focus() {},
+                click() { this._clicks++; },
+                matches(sel) { return matchesSimple(this, sel); },
+                dispatchEvent() {},
+                closest(sel) {
+                    let cur = this;
+                    while (cur) {
+                        if (matchesSimple(cur, sel)) return cur;
+                        cur = cur.parentElement;
+                    }
+                    return null;
+                },
+                querySelectorAll(sel) {
+                    const out = [];
+                    const walk = (n) => {
+                        for (const c of n.children) {
+                            if (matchesSimple(c, sel)) out.push(c);
+                            walk(c);
+                        }
+                    };
+                    walk(this);
+                    return out;
+                },
+                querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+                get nextElementSibling() {
+                    if (!this.parentElement) return null;
+                    const idx = this.parentElement.children.indexOf(this);
+                    return idx >= 0 ? (this.parentElement.children[idx + 1] || null) : null;
+                },
+                get previousElementSibling() {
+                    if (!this.parentElement) return null;
+                    const idx = this.parentElement.children.indexOf(this);
+                    return idx > 0 ? (this.parentElement.children[idx - 1] || null) : null;
+                }
+            };
+            for (const c of children) {
+                c.parentElement = node;
+                node.children.push(c);
+                node.childNodes.push(c);
+            }
+            return node;
+        }
+
+        function createEnv(src, body, opts = {}) {
+            const loc = Object.assign({
+                href: "https://tenant.us.auth0.com/login?state=abc&redirect_uri=https%3A%2F%2Fapp.example.org%2Fauth%2Fsigned-in%2F",
+                hostname: "tenant.us.auth0.com",
+                pathname: "/login",
+                search: "?state=abc&redirect_uri=https%3A%2F%2Fapp.example.org%2Fauth%2Fsigned-in%2F",
+                hash: ""
+            }, opts.location || {});
+            const store = {};
+            const doc = {
+                title: opts.title !== undefined ? opts.title : "Sign In with Auth0",
+                referrer: opts.referrer || "",
+                body,
+                querySelectorAll: (sel) => body.querySelectorAll(sel),
+                querySelector: (sel) => body.querySelector(sel),
+                getElementById: (id) => body.querySelector("#" + id)
+            };
+            const win = {
+                location: loc,
+                sessionStorage: {
+                    getItem: (k) => Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null,
+                    setItem: (k, v) => { store[k] = String(v); },
+                    removeItem: (k) => { delete store[k]; }
+                },
+                getComputedStyle: () => ({ display: "block", visibility: "visible", opacity: "1" }),
+                HTMLInputElement: { prototype: {} }
+            };
+            win.top = win;
+            win.self = win;
+            const ctx = {
+                window: win,
+                document: doc,
+                location: loc,
+                navigator: { language: "en-US" },
+                URL,
+                URLSearchParams,
+                console: { log() {}, warn() {}, error() {} },
+                setTimeout: (fn) => { fn(); return 0; },
+                clearTimeout() {},
+                Event: function(t) { this.type = t; },
+                InputEvent: function(t) { this.type = t; },
+                KeyboardEvent: function(t) { this.type = t; },
+                ClipboardEvent: function(t) { this.type = t; },
+                DataTransfer: function() { this.setData = () => {}; }
+            };
+            vm.createContext(ctx);
+            vm.runInContext(extractSsot(src), ctx);
+            return ctx;
+        }
+
+        function runTarget(src) {
+            // 1. Auth0 Lock v11.29 Email Passwordless vcode screen (exact structure)
+            const vcodeInput = makeNode("input", {
+                id: "1-vcode",
+                type: "tel",
+                name: "vcode",
+                class: "auth0-lock-input auth0-lock-input-code",
+                placeholder: "your code",
+                autocomplete: "off",
+                autocapitalize: "off",
+                "aria-label": "vcode",
+                "aria-invalid": "false"
+            });
+            const resendLink = makeNode("a", { class: "auth0-lock-alternative-link", href: "#" }, "Did not get the code?");
+            const submitBtn = makeNode("button", { class: "auth0-lock-submit", name: "submit", type: "submit", "aria-label": "Submit" }, "Submit");
+            const emailForm = makeNode("form", { class: "auth0-lock-widget", method: "post" }, "", [
+                makeNode("div", { class: "auth0-lock-header" }, "", [
+                    makeNode("div", { class: "auth0-lock-firstname" }, "Welcome Alex!")
+                ]),
+                makeNode("div", { class: "auth0-lock-form" }, "", [
+                    makeNode("p", {}, "An email with the code has been sent to alex.turner@example.org."),
+                    makeNode("div", { class: "auth0-lock-input-block auth0-lock-input-vcode" }, "", [
+                        makeNode("div", { class: "auth0-lock-input-wrap" }, "", [vcodeInput])
+                    ]),
+                    makeNode("p", { class: "auth0-lock-alternative" }, "", [resendLink])
+                ]),
+                submitBtn
+            ]);
+            const emailEnv = createEnv(src, makeNode("body", {}, "", [emailForm]));
+            const emailDiag = emailEnv.diagnosePageDom();
+            const isEmailDisq = emailEnv.isDisqualifiedInput(vcodeInput);
+            const emailInputsFound = emailEnv.findOtpInputs();
+            const emailErrInitial = emailEnv.detectPageError();
+            const resendFound = emailEnv.findResendControl();
+            const fillOk = emailEnv.fillAndSubmit("303063", true);
+
+            // Error banner variant
+            const errForm = makeNode("form", { class: "auth0-lock-widget", method: "post" }, "", [
+                makeNode("div", { class: "auth0-global-message auth0-global-message-error" }, "", [
+                    makeNode("span", {}, "Wrong email or verification code.")
+                ]),
+                makeNode("p", {}, "An email with the code has been sent to alex.turner@example.org."),
+                makeNode("input", { id: "1-vcode", type: "tel", name: "vcode", class: "auth0-lock-input auth0-lock-input-code", placeholder: "your code", autocomplete: "off" })
+            ]);
+            const errDetected = createEnv(src, makeNode("body", {}, "", [errForm])).detectPageError();
+
+            // Step 1 Auth0 Lock Email screen (passwordless, no password input)
+            const step1Input = makeNode("input", { id: "1-email", type: "email", name: "email", placeholder: "yours@example.com", class: "auth0-lock-input" });
+            const step1Form = makeNode("form", { class: "auth0-lock-widget", method: "post" }, "", [
+                makeNode("p", {}, "Or your registered email to log in"),
+                step1Input,
+                makeNode("button", { class: "auth0-lock-submit", type: "submit" }, "Submit")
+            ]);
+            const step1Found = createEnv(src, makeNode("body", {}, "", [step1Form])).findEmailInput();
+
+            // Adversarial: Auth0 Lock SMS passwordless (MUST stay blocked by Gate C3)
+            const smsInput = makeNode("input", {
+                id: "1-vcode",
+                type: "tel",
+                name: "vcode",
+                class: "auth0-lock-input auth0-lock-input-code",
+                placeholder: "your code",
+                autocomplete: "off",
+                "aria-label": "vcode"
+            });
+            const smsForm = makeNode("form", { class: "auth0-lock-widget", method: "post" }, "", [
+                makeNode("p", {}, "An SMS with the code has been sent to +15551234567."),
+                smsInput
+            ]);
+            const smsEnv = createEnv(src, makeNode("body", {}, "", [smsForm]));
+            const smsDiag = smsEnv.diagnosePageDom();
+            const smsInputDiag = smsEnv.diagnoseDomInput(smsInput);
+
+            // Adversarial: promo input with placeholder="your code" in checkout form
+            const promoInput = makeNode("input", { type: "text", name: "promo", placeholder: "your code" });
+            const promoForm = makeNode("form", { class: "checkout-form" }, "Promo discount code", [promoInput]);
+            const promoDiag = createEnv(src, makeNode("body", {}, "", [promoForm]), {
+                location: { href: "https://shop.example.org/checkout", hostname: "shop.example.org", pathname: "/checkout", search: "" }
+            }).diagnosePageDom();
+
+            // Synthetic sandbox parity
+            const sandboxEmail = emailEnv.diagnoseSyntheticSample({
+                name: "vcode",
+                id: "1-vcode",
+                type: "tel",
+                placeholder: "your code",
+                className: "auth0-lock-input auth0-lock-input-code",
+                contextText: "An email with the code has been sent to alex.turner@example.org."
+            });
+            const sandboxSms = emailEnv.diagnoseSyntheticSample({
+                name: "vcode",
+                id: "1-vcode",
+                type: "tel",
+                placeholder: "your code",
+                className: "auth0-lock-input auth0-lock-input-code",
+                contextText: "An SMS with the code has been sent to +15551234567."
+            });
+
+            // Hosted IdP redirect_uri & referrer cases
+            const clerkDomain = createEnv(src, makeNode("body"), {
+                location: {
+                    href: "https://accounts.example.clerk.accounts.dev/sign-in?redirect_url=https%3A%2F%2Fportal.example.org%2Fhome",
+                    hostname: "accounts.example.clerk.accounts.dev",
+                    pathname: "/sign-in",
+                    search: "?redirect_url=https%3A%2F%2Fportal.example.org%2Fhome"
+                }
+            }).detectTargetDomain();
+            const cognitoDomain = createEnv(src, makeNode("body"), {
+                location: {
+                    href: "https://myapp.auth.us-east-1.amazoncognito.com/login?redirect_uri=https%3A%2F%2Fconsole.example.net%2Fcb",
+                    hostname: "myapp.auth.us-east-1.amazoncognito.com",
+                    pathname: "/login",
+                    search: "?redirect_uri=https%3A%2F%2Fconsole.example.net%2Fcb"
+                }
+            }).detectTargetDomain();
+            const auth0RefInfo = createEnv(src, makeNode("body"), {
+                location: {
+                    href: "https://tenant.us.auth0.com/u/login/passwordless-email-challenge?state=xyz",
+                    hostname: "tenant.us.auth0.com",
+                    pathname: "/u/login/passwordless-email-challenge",
+                    search: "?state=xyz"
+                },
+                referrer: "https://app.example.org/login"
+            }).detectTargetDomainInfo();
+            const localhostRejected = createEnv(src, makeNode("body"), {
+                location: {
+                    href: "https://tenant.us.auth0.com/login?redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcb",
+                    hostname: "tenant.us.auth0.com",
+                    pathname: "/login",
+                    search: "?redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcb"
+                }
+            }).detectTargetDomain();
+            const sameIdpRejected = createEnv(src, makeNode("body"), {
+                location: {
+                    href: "https://tenant.us.auth0.com/login?redirect_uri=https%3A%2F%2Fother.us.auth0.com%2Fcb",
+                    hostname: "tenant.us.auth0.com",
+                    pathname: "/login",
+                    search: "?redirect_uri=https%3A%2F%2Fother.us.auth0.com%2Fcb"
+                }
+            }).detectTargetDomain();
+
+            return {
+                isEmailDisq,
+                foundCount: emailInputsFound.length,
+                emailDiag,
+                emailErrInitial,
+                resendText: resendLink && resendFound ? resendFound.textContent : null,
+                fillOk,
+                filledValue: vcodeInput.value,
+                submitClicks: submitBtn._clicks,
+                errDetected,
+                step1Found: step1Found === step1Input,
+                smsDiag,
+                smsInputDiag,
+                promoDiag,
+                sandboxEmail,
+                sandboxSms,
+                clerkDomain,
+                cognitoDomain,
+                auth0RefInfo,
+                localhostRejected,
+                sameIdpRejected
+            };
+        }
+
+        console.log(JSON.stringify({ ext: runTarget(contentJs), user: runTarget(userJs) }));
+        """.replace("__CONTENT_JS__", json.dumps(content_js)).replace("__USER_JS__", json.dumps(user_js))
+
+        proc = subprocess.run(["node", "-e", js_code], capture_output=True, text=True, cwd=str(REPO_ROOT))
+        self.assertEqual(proc.returncode, 0, f"Node script failed: {proc.stderr}")
+        data = json.loads(proc.stdout)
+
+        for target in ("ext", "user"):
+            r = data[target]
+            self.assertFalse(r["isEmailDisq"], target)
+            self.assertEqual(r["foundCount"], 1, target)
+            self.assertEqual(r["emailDiag"]["domain"], "app.example.org", target)
+            self.assertEqual(r["emailDiag"]["frame_host"], "tenant.us.auth0.com", target)
+            self.assertEqual(r["emailDiag"]["domain_source"], "oauth_redirect_uri", target)
+            self.assertEqual(r["emailDiag"]["page_channel"], "email_otp", target)
+            self.assertEqual(r["emailDiag"]["detected_email"], "alex.turner@example.org", target)
+            self.assertNotIn("auth0", (r["emailDiag"]["brand_hint"] or "").lower(), target)
+            self.assertIn("tenant", (r["emailDiag"]["brand_hint"] or "").lower(), target)
+            self.assertFalse(r["emailErrInitial"]["hasError"], f"{target}: static 'Did not get the code?' must not trip error")
+            self.assertEqual(r["resendText"], "Did not get the code?", target)
+            self.assertTrue(r["fillOk"], target)
+            self.assertEqual(r["filledValue"], "303063", target)
+            self.assertEqual(r["submitClicks"], 1, target)
+            self.assertTrue(r["errDetected"]["hasError"], f"{target}: Auth0 error banner must be detected")
+            self.assertTrue(r["step1Found"], f"{target}: Auth0 Lock passwordless email step must be detected")
+
+            # Adversarial checks
+            self.assertEqual(r["smsDiag"]["otp_input_count"], 0, target)
+            self.assertEqual(r["smsDiag"]["page_channel"], "sms_only_blocked", target)
+            self.assertEqual(r["smsInputDiag"]["rule_id"], "sms_only_context", target)
+            self.assertEqual(r["promoDiag"]["otp_input_count"], 0, target)
+            self.assertEqual(r["sandboxEmail"]["qualified"], True, target)
+            self.assertEqual(r["sandboxSms"]["disqualified"], True, target)
+            self.assertEqual(r["sandboxSms"]["rule_id"], "sms_only_context", target)
+
+            # Hosted IdP target resolution
+            self.assertEqual(r["clerkDomain"], "portal.example.org", target)
+            self.assertEqual(r["cognitoDomain"], "console.example.net", target)
+            self.assertEqual(r["auth0RefInfo"]["domain"], "app.example.org", target)
+            self.assertEqual(r["auth0RefInfo"]["domain_source"], "oauth_referrer", target)
+            self.assertEqual(r["localhostRejected"], "tenant.us.auth0.com", target)
+            self.assertEqual(r["sameIdpRejected"], "tenant.us.auth0.com", target)
+
+    def test_mutation_observer_watches_visibility_attribute_flips(self):
+        """Auth0 Lock mounts hidden and flips inline style visibility without childList mutations."""
+        import re
+
+        for rel in ("extension/content.js", "userscript/spark-otp.user.js"):
+            src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+            m = re.search(r"observer\.observe\([^)]*\{([\s\S]*?)\}\s*\);", src)
+            self.assertIsNotNone(m, f"{rel}: observer.observe block missing")
+            opts = m.group(1)
+            self.assertIn("attributes: true", opts, f"{rel}: must observe attribute flips")
+            for attr in ('"style"', '"class"', '"hidden"', '"aria-hidden"'):
+                self.assertIn(attr, opts, f"{rel}: attributeFilter missing {attr}")
+            self.assertIn("if (mutationTimer) return;", src, f"{rel}: must throttle mutations instead of starving debounce")
+
+        # Simulate Auth0 Lock mounting with style="visibility: hidden;" then flipping to visible
+        content_js = (REPO_ROOT / "extension" / "content.js").read_text(encoding="utf-8")
+        js_code = r"""
+        const vm = require("vm");
+        const contentJs = __CONTENT_JS__;
+        let observedOpts = null;
+        let obsCb = null;
+        const timers = [];
+        let styleVis = "hidden";
+        const emailInput = {
+            tagName: "INPUT",
+            type: "email",
+            id: "1-email",
+            name: "email",
+            placeholder: "yours@example.com",
+            className: "auth0-lock-input",
+            dataset: {},
+            value: "",
+            disabled: false,
+            readOnly: false,
+            offsetParent: {},
+            getAttribute: (k) => k === "type" ? "email" : (k === "id" ? "1-email" : null),
+            getBoundingClientRect: () => ({ top: 100, left: 100, width: 220, height: 40 }),
+            closest: (sel) => sel.includes("auth0-lock-widget") ? form : null,
+            addEventListener: () => {}
+        };
+        const form = {
+            tagName: "FORM",
+            className: "auth0-lock-widget",
+            textContent: "Or your registered email to log in",
+            querySelectorAll: (sel) => sel.includes("password") ? [] : (sel.includes("email") ? [emailInput] : []),
+            addEventListener: () => {}
+        };
+        const pill = { id: "spark-otp-pill-container", style: {}, innerHTML: "", closest: () => pill };
+        const doc = {
+            readyState: "complete",
+            title: "Sign In with Auth0",
+            referrer: "",
+            body: {
+                querySelectorAll: (sel) => sel.includes("email") ? [emailInput] : (sel.includes("form") ? [form] : []),
+                querySelector: (sel) => sel.includes("email") ? emailInput : null,
+                appendChild: () => {}
+            },
+            querySelectorAll: (sel) => sel.includes("email") ? [emailInput] : (sel.includes("form") ? [form] : []),
+            querySelector: (sel) => sel.includes("email") ? emailInput : null,
+            documentElement: {},
+            getElementById: (id) => id === "spark-otp-pill-container" ? pill : null,
+            createElement: () => pill,
+            addEventListener: () => {}
+        };
+        const win = {
+            location: {
+                href: "https://tenant.us.auth0.com/login?redirect_uri=https%3A%2F%2Fapp.example.org%2Fcb",
+                hostname: "tenant.us.auth0.com",
+                pathname: "/login",
+                search: "?redirect_uri=https%3A%2F%2Fapp.example.org%2Fcb",
+                hash: ""
+            },
+            sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+            getComputedStyle: () => ({ display: "block", visibility: styleVis, opacity: "1" }),
+            addEventListener: () => {}
+        };
+        win.top = win; win.self = win;
+        const ctx = {
+            window: win, document: doc, location: win.location, navigator: { language: "en-US" },
+            URL, URLSearchParams, console: { log() {}, warn() {}, error() {} },
+            setTimeout: (fn) => { timers.push(fn); return timers.length; },
+            clearTimeout: () => {},
+            setInterval: () => 0, clearInterval: () => {},
+            MutationObserver: function(cb) { obsCb = cb; this.observe = (_t, opts) => { observedOpts = opts; }; this.disconnect = () => {}; }
+        };
+        vm.createContext(ctx);
+        vm.runInContext(contentJs, ctx);
+        const initialHtml = pill.innerHTML;
+        // Flip visibility via attribute mutation (no childList change)
+        styleVis = "visible";
+        obsCb([{ type: "attributes", attributeName: "style", target: { nodeType: 1, closest: () => null } }]);
+        while (timers.length) timers.shift()();
+        console.log(JSON.stringify({ observedOpts, initialEmpty: initialHtml === "", afterFlipHasPill: pill.innerHTML.includes("spark-otp-card") }));
+        """.replace("__CONTENT_JS__", json.dumps(content_js))
+        proc = subprocess.run(["node", "-e", js_code], capture_output=True, text=True, cwd=str(REPO_ROOT))
+        self.assertEqual(proc.returncode, 0, f"Node script failed: {proc.stderr}")
+        out = json.loads(proc.stdout)
+        self.assertTrue(out["initialEmpty"], "Hidden Auth0 Lock input must not render pill before animation completes")
+        self.assertTrue(out["afterFlipHasPill"], "Flipping visibility via style attribute must trigger pill render")
+        self.assertTrue(out["observedOpts"]["attributes"])
+        self.assertIn("style", out["observedOpts"]["attributeFilter"])
+
+    def test_pill_z_index_clears_auth0_lock_overlay(self):
+        """Auth0 Lock overlay uses z-index: 1000000; pill must sit at max 32-bit z-index (2147483647)."""
+        import re
+
+        css_src = (REPO_ROOT / "extension" / "styles.css").read_text(encoding="utf-8")
+        user_src = (REPO_ROOT / "userscript" / "spark-otp.user.js").read_text(encoding="utf-8")
+        m_css = re.search(r"#spark-otp-pill-container\s*\{[^}]*z-index:\s*(\d+)\s*;", css_src)
+        self.assertIsNotNone(m_css, "extension/styles.css missing #spark-otp-pill-container z-index")
+        self.assertEqual(int(m_css.group(1)), 2147483647)
+        self.assertGreater(int(m_css.group(1)), 1000000)
+
+        m_user = re.search(r"z-index:\s*(\d+)\s*;", user_src)
+        self.assertIsNotNone(m_user, "userscript/spark-otp.user.js missing pill z-index")
+        self.assertEqual(int(m_user.group(1)), 2147483647)
+        self.assertGreater(int(m_user.group(1)), 1000000)
+
+
 if __name__ == "__main__":
     unittest.main()
 

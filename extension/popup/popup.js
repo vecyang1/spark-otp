@@ -415,7 +415,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
 
-  async function fetchBackendReconciliation(domain, brandHint) {
+  async function fetchBackendReconciliation(domain, brandHint, account) {
     if (!inspectorBackendReconcile || !domain || domain.includes(" ")) {
       if (inspectorBackendReconcile) inspectorBackendReconcile.style.display = "none";
       if (btnFillInspectedCode) btnFillInspectedCode.style.display = "none";
@@ -426,6 +426,9 @@ document.addEventListener("DOMContentLoaded", async () => {
       let url = `http://127.0.0.1:${port}/api/diagnose?target=${encodeURIComponent(domain)}&allow_expired=true`;
       if (brandHint) {
         url += `&hint=${encodeURIComponent(brandHint)}`;
+      }
+      if (account) {
+        url += `&account=${encodeURIComponent(account)}`;
       }
       const res = await fetch(url, { cache: "no-store" });
       if (!res.ok) return;
@@ -445,12 +448,14 @@ document.addEventListener("DOMContentLoaded", async () => {
       } else {
         activeInspectedCode = "";
         if (btnFillInspectedCode) btnFillInspectedCode.style.display = "none";
-        const cands = Array.isArray(diag.candidate_evaluations) ? diag.candidate_evaluations : [];
+        const cands = Array.isArray(diag.candidates)
+          ? diag.candidates
+          : (Array.isArray(diag.candidate_evaluations) ? diag.candidate_evaluations : []);
         const topCand = cands[0];
         if (topCand) {
           inspectorBackendReconcile.innerHTML =
             `<div>${t("reconcile_none")}</div>` +
-            `<div style="color:#94a3b8;font-size:10px;margin-top:2px;">Latest: ${topCand.subject || "(no subject)"} → <span class="rule-code-pill">${topCand.failure_reason || "NO_MATCH"}</span></div>`;
+            `<div style="color:#94a3b8;font-size:10px;margin-top:2px;">Latest: ${topCand.subject || "(no subject)"} → <span class="rule-code-pill">${topCand.failure_reason || topCand.status || "NO_MATCH"}</span></div>`;
         } else {
           inspectorBackendReconcile.innerHTML = `<div>${t("reconcile_none")}</div>`;
         }
@@ -528,7 +533,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
 
     activeInspectedDomain = report.domain || "";
-    inspectorDomain.textContent = report.domain || "(unknown)";
+    if (report.frame_host && report.domain && report.frame_host !== report.domain) {
+      const srcSuffix = report.domain_source ? ` · ${report.domain_source}` : "";
+      inspectorDomain.textContent = `${report.domain} (via ${report.frame_host}${srcSuffix})`;
+    } else {
+      inspectorDomain.textContent = report.domain || "(unknown)";
+    }
     updateBlockSiteButtonState();
 
     const channel = isHostBlocked(activeInspectedDomain) ? "site_disabled" : (report.detected_channel || report.page_channel || "none");
@@ -564,7 +574,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       html += `<div style="margin-top:4px;"><span class="rule-code-pill">${topMatch.rule_id}</span><span>${topMatch.reason || ""}</span></div>`;
     }
     inspectorVerdict.innerHTML = html;
-    fetchBackendReconciliation(activeInspectedDomain, report.brand_hint || "");
+    fetchBackendReconciliation(activeInspectedDomain, report.brand_hint || "", report.detected_email || savedAccount || "");
   }
 
   function inspectActiveTab() {

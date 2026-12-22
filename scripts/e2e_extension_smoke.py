@@ -90,71 +90,143 @@ CDP_NODE_SCRIPT = r"""
   }
   if (!version) throw new Error('CDP endpoint not reachable');
 
-  // Prove the real unpacked extension registered its service worker.
-  const targets = await jget(CDP + '/json/list');
+  // Wait up to 10s for both the mock login page target and Spark OTP's service worker target.
+  let targets = [];
+  let pageTarget = null;
+  let sparkSwTarget = null;
+  for (let i = 0; i < 50; i++) {
+    targets = await jget(CDP + '/json/list');
+    pageTarget = targets.find((t) => t.type === 'page' && (t.url || '').includes('127.0.0.1:' + process.argv[2])) ||
+                 targets.find((t) => t.type === 'page');
+    sparkSwTarget = targets.find((t) =>
+      t.type === 'service_worker' &&
+      (t.url || '').indexOf('chrome-extension://') === 0 &&
+      (t.url || '').includes('/extension/background.js')
+    );
+    if (pageTarget && sparkSwTarget) break;
+    await sleep(200);
+  }
   const extWorkers = targets.filter((t) =>
     (t.type === 'service_worker' || t.type === 'background_page') &&
     (t.url || '').indexOf('chrome-extension://') === 0
   ).map((t) => ({ type: t.type, url: t.url }));
-  const pageTarget = targets.find((t) => t.type === 'page');
   if (!pageTarget) throw new Error('no page target');
 
-  const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
-  await new Promise((res, rej) => { ws.addEventListener('open', res); ws.addEventListener('error', rej); });
-  const results = new Map();
-  const requests = [];
-  ws.addEventListener('message', (ev) => {
-    const m = JSON.parse(ev.data);
-    if (m.id !== undefined) results.set(m.id, m);
-    if (m.method === 'Network.requestWillBeSent') requests.push(m.params.request.url);
-  });
-  let nextId = 1;
-  const raw = (method, params = {}) => {
-    const id = nextId++;
-    ws.send(JSON.stringify({ id, method, params }));
+  function makeCdpClient(wsUrl, reqBucket) {
+    const ws = new WebSocket(wsUrl);
+    const results = new Map();
+    let nextId = 1;
+    ws.addEventListener('message', (ev) => {
+      const m = JSON.parse(ev.data);
+      if (m.id !== undefined) results.set(m.id, m);
+      if (m.method === 'Network.requestWillBeSent' && m.params && m.params.request) {
+        reqBucket.push(m.params.request.url);
+      }
+    });
+    const raw = (method, params = {}) => {
+      const id = nextId++;
+      ws.send(JSON.stringify({ id, method, params }));
+      return id;
+    };
+    async function wait(id, ms = 12000) {
+      const t = Date.now();
+      while (Date.now() - t < ms) {
+        if (results.has(id)) return results.get(id);
+        await sleep(50);
+      }
+      throw new Error('CDP timeout for command id ' + id);
+    }
+    return {
+      ws,
+      ready: new Promise((res, rej) => { ws.addEventListener('open', res); ws.addEventListener('error', rej); }),
+      raw,
+      wait,
+      async run(expression) {
+        const r = await wait(raw('Runtime.evaluate', { expression, returnByValue: true }));
+        if (r.result && r.result.exceptionDetails) {
+          throw new Error('eval exception: ' + JSON.stringify(r.result.exceptionDetails).slice(0, 300));
+        }
+        return r.result && r.result.result ? r.result.result.value : undefined;
+      },
+      close() { try { ws.close(); } catch (e) {} }
+    };
+  }
+
+  const pageRequests = [];
+  const swRequests = [];
+  const swSessions = new Set();
+
+  // Attach at the browser target level with flatten=true so Network.enable works on MV3 service workers
+  // (direct WS Network.enable on a service_worker target times out in Chromium 151+/160+).
+  const browserWs = new WebSocket(version.webSocketDebuggerUrl);
+  await new Promise((res, rej) => { browserWs.addEventListener('open', res); browserWs.addEventListener('error', rej); });
+  let bNextId = 1;
+  const bSend = (method, params = {}, sessionId) => {
+    const id = bNextId++;
+    const msg = { id, method, params };
+    if (sessionId) msg.sessionId = sessionId;
+    browserWs.send(JSON.stringify(msg));
     return id;
   };
-  async function wait(id, ms = 12000) {
-    const t = Date.now();
-    while (Date.now() - t < ms) {
-      if (results.has(id)) return results.get(id);
-      await sleep(50);
+  browserWs.addEventListener('message', (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.method === 'Target.attachedToTarget' && m.params && m.params.targetInfo) {
+      const ti = m.params.targetInfo;
+      if (ti.type === 'service_worker' && (ti.url || '').includes('/extension/background.js')) {
+        swSessions.add(m.params.sessionId);
+        bSend('Network.enable', {}, m.params.sessionId);
+      }
+    } else if (m.method === 'Network.requestWillBeSent' && m.sessionId && swSessions.has(m.sessionId) && m.params && m.params.request) {
+      swRequests.push(m.params.request.url);
     }
-    throw new Error('CDP timeout for command id ' + id);
-  }
-  async function run(expression) {
-    const r = await wait(raw('Runtime.evaluate', { expression, returnByValue: true }));
-    if (r.result && r.result.exceptionDetails) {
-      throw new Error('eval exception: ' + JSON.stringify(r.result.exceptionDetails).slice(0, 300));
+  });
+  bSend('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true });
+
+  const pageCdp = makeCdpClient(pageTarget.webSocketDebuggerUrl, pageRequests);
+  await pageCdp.ready;
+  await pageCdp.wait(pageCdp.raw('Network.enable'), 6000);
+  await pageCdp.wait(pageCdp.raw('Page.enable'), 6000);
+  await pageCdp.wait(pageCdp.raw('Runtime.enable'), 12000);
+
+  // Explicitly navigate via Page.navigate if Chrome left the attached page target on about:blank
+  try {
+    const curHref = await pageCdp.run('location.href');
+    if (curHref !== PAGE) {
+      await pageCdp.wait(pageCdp.raw('Page.navigate', { url: PAGE }), 10000);
     }
-    const v = r.result && r.result.result ? r.result.result.value : undefined;
-    return v;
+  } catch (e) {
+    await pageCdp.wait(pageCdp.raw('Page.navigate', { url: PAGE }), 10000);
   }
 
-  await wait(raw('Network.enable'), 6000);
-  await wait(raw('Runtime.enable'), 12000);
-
-  await run(`location.href = ${JSON.stringify(PAGE)}`);
   let loaded = false;
+  let lastSt = null;
+  let lastErr = null;
   for (let i = 0; i < 60; i++) {
     await sleep(250);
     try {
-      const st = JSON.parse(await run(`JSON.stringify({ready: document.readyState, btn: !!document.getElementById('send-btn')})`));
+      const rawVal = await pageCdp.run(`JSON.stringify({href: location.href, ready: document.readyState, btn: !!document.getElementById('send-btn')})`);
+      lastSt = rawVal;
+      const st = JSON.parse(rawVal);
       if (st.btn && st.ready !== 'loading') { loaded = true; break; }
-    } catch (e) {}
+    } catch (e) {
+      lastErr = String(e);
+    }
   }
-  if (!loaded) throw new Error('mock login page did not load');
+  if (!loaded) throw new Error('mock login page did not load; target=' + pageTarget.url + ' lastSt=' + lastSt + ' lastErr=' + lastErr);
 
-  const before = JSON.parse(await run(`JSON.stringify({
+  // Allow content script document_idle injection + chrome.storage.sync callback
+  await sleep(600);
+
+  const before = JSON.parse(await pageCdp.run(`JSON.stringify({
     href: location.href,
     hasEmail: !!document.getElementById('email'),
     pill: (document.getElementById('spark-otp-pill-container') || {}).innerText || ''
   })`));
 
-  await run(`document.getElementById('send-btn').click()`);
+  await pageCdp.run(`document.getElementById('send-btn').click()`);
   await sleep(4000);
 
-  const after = JSON.parse(await run(`JSON.stringify({
+  const after = JSON.parse(await pageCdp.run(`JSON.stringify({
     hasOtp: !!document.getElementById('code'),
     pill: (document.getElementById('spark-otp-pill-container') || {}).innerText || '',
     authStates: Object.keys(sessionStorage)
@@ -162,7 +234,8 @@ CDP_NODE_SCRIPT = r"""
       .map((k) => { try { return { key: k, value: JSON.parse(sessionStorage.getItem(k)) }; } catch (e) { return { key: k, value: null }; } })
   })`));
 
-  const apiRequests = requests.filter((u) => u.indexOf('/api/') !== -1 && u.indexOf('domain=') !== -1);
+  const allRequests = swRequests.concat(pageRequests);
+  const apiRequests = allRequests.filter((u) => u.indexOf('/api/') !== -1 && u.indexOf('domain=') !== -1);
   const streamReq = apiRequests.find((u) => u.indexOf('/api/stream') !== -1) || '';
   const m = streamReq.match(/since_time=(\d+)/);
 
@@ -170,10 +243,13 @@ CDP_NODE_SCRIPT = r"""
     browser: version.Browser,
     extensionServiceWorkers: extWorkers,
     before, after,
+    swRequestCount: swRequests.filter((u) => u.indexOf('/api/') !== -1).length,
+    pageRequestCount: pageRequests.filter((u) => u.indexOf('/api/') !== -1).length,
     apiRequests: apiRequests.slice(-6),
     streamSinceTime: m ? Number(m[1]) : null
   }));
-  ws.close();
+  try { browserWs.close(); } catch (e) {}
+  pageCdp.close();
   process.exit(0);
 })().catch((e) => { console.error('CDP_ERROR: ' + ((e && e.stack) || e)); process.exit(1); });
 """
@@ -199,7 +275,21 @@ def find_chrome_binary(explicit=None):
     for pat in patterns:
         for candidate in sorted(glob.glob(pat), reverse=True):
             if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-                return candidate, pat
+                try:
+                    probe = subprocess.run(
+                        [candidate, "--headless=new", "--disable-gpu", "--dump-dom", "about:blank"],
+                        capture_output=True,
+                        text=True,
+                        timeout=8,
+                    )
+                    if (
+                        probe.returncode == 0
+                        and "<html>" in (probe.stdout or "").lower()
+                        and "unrecognized flag" not in (probe.stderr or "").lower()
+                    ):
+                        return candidate, pat
+                except Exception:
+                    continue
     return None, None
 
 
@@ -295,7 +385,7 @@ def main():
                 f"--load-extension={REPO_ROOT}",
                 f"--disable-extensions-except={REPO_ROOT}",
                 f"--remote-debugging-port={cdp_port}",
-                "about:blank",
+                f"http://127.0.0.1:{page_port}/cloudflare-mock.html",
             ],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

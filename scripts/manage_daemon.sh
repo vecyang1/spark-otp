@@ -25,28 +25,39 @@ cleanup_legacy_plists() {
 
 case "$1" in
   start)
-    HEALTH=$(curl -s http://127.0.0.1:9428/api/health 2>/dev/null)
+    HEALTH=$(curl -fsS --max-time 3 http://127.0.0.1:9428/api/health 2>/dev/null)
     if [ -n "$HEALTH" ]; then
       echo "spark-otp daemon is already running: $HEALTH"
       exit 0
+    fi
+    STALE_PIDS=$(lsof -ti :9428 2>/dev/null || true)
+    if [ -n "$STALE_PIDS" ]; then
+      echo "Detected unresponsive spark-otp listener on port 9428 (PID: $STALE_PIDS), cleaning up before start..."
+      launchctl unload "$TARGET_PLIST" 2>/dev/null || true
+      kill $STALE_PIDS 2>/dev/null || true
+      sleep 1
+      REMAINING_PIDS=$(lsof -ti :9428 2>/dev/null || true)
+      if [ -n "$REMAINING_PIDS" ]; then
+        kill -9 $REMAINING_PIDS 2>/dev/null || true
+        sleep 0.5
+      fi
     fi
     if [ -f "$TARGET_PLIST" ]; then
       echo "Starting spark-otp daemon via LaunchAgent..."
       cleanup_legacy_plists
       launchctl unload "$TARGET_PLIST" 2>/dev/null || true
       launchctl load "$TARGET_PLIST"
-      for i in {1..20}; do
-        HEALTH=$(curl -s http://127.0.0.1:9428/api/health 2>/dev/null)
+      for i in {1..16}; do
+        HEALTH=$(curl -fsS --max-time 2 http://127.0.0.1:9428/api/health 2>/dev/null)
         if [ -n "$HEALTH" ]; then break; fi
         sleep 0.5
       done
       if [ -n "$HEALTH" ]; then
         echo "spark-otp daemon started successfully via LaunchAgent"
-      else
-        echo "Failed to start daemon via LaunchAgent. Check $LOG_FILE and /tmp/spark-otp-err.log"
-        exit 1
+        exit 0
       fi
-      exit 0
+      echo "LaunchAgent start failed (likely TCC/session restriction); unloading LaunchAgent and falling back to direct background daemon..."
+      launchctl unload "$TARGET_PLIST" 2>/dev/null || true
     fi
     echo "Starting spark-otp daemon on port 9428..."
     nohup "$PYTHON_BIN" -B -u "$PROJECT_DIR/cli.py" serve --port 9428 > "$LOG_FILE" 2>&1 &
@@ -54,12 +65,12 @@ case "$1" in
     echo $PID > "$PID_FILE"
     for i in {1..20}; do
       if kill -0 $PID 2>/dev/null; then
-        HEALTH=$(curl -s http://127.0.0.1:9428/api/health 2>/dev/null)
+        HEALTH=$(curl -fsS --max-time 3 http://127.0.0.1:9428/api/health 2>/dev/null)
         if [ -n "$HEALTH" ]; then break; fi
       fi
       sleep 0.5
     done
-    if kill -0 $PID 2>/dev/null; then
+    if kill -0 $PID 2>/dev/null && [ -n "$HEALTH" ]; then
       echo "spark-otp daemon started successfully (PID $PID)"
     else
       echo "Failed to start daemon. Check $LOG_FILE"
@@ -85,7 +96,7 @@ case "$1" in
     echo "Stopped"
     ;;
   status)
-    HEALTH=$(curl -s http://127.0.0.1:9428/api/health 2>/dev/null)
+    HEALTH=$(curl -fsS --max-time 3 http://127.0.0.1:9428/api/health 2>/dev/null)
     PID=$(lsof -ti :9428 2>/dev/null | head -n 1)
     LAUNCHD_STATUS=$(launchctl list | grep -E "spark[-_]otp" || true)
     if [ -n "$HEALTH" ]; then
@@ -127,7 +138,7 @@ case "$1" in
     launchctl unload "$TARGET_PLIST" 2>/dev/null || true
     launchctl load "$TARGET_PLIST"
     for i in {1..20}; do
-      HEALTH=$(curl -s http://127.0.0.1:9428/api/health 2>/dev/null)
+      HEALTH=$(curl -fsS --max-time 3 http://127.0.0.1:9428/api/health 2>/dev/null)
       if [ -n "$HEALTH" ]; then break; fi
       sleep 0.5
     done

@@ -175,12 +175,69 @@
 
   // Determine target domain cleanly
   function detectTargetDomain() {
+    const HOSTED_IDP_SUFFIXES = [
+      "auth0.com",
+      "clerk.accounts.dev",
+      "clerk.dev",
+      "amazoncognito.com",
+      "okta.com",
+      "oktapreview.com",
+      "okta-emea.com",
+      "authkit.app",
+      "kinde.com",
+      "supabase.co",
+      "firebaseapp.com",
+      "b2clogin.com",
+      "onelogin.com",
+      "frontegg.com",
+      "descope.com",
+      "stytch.com",
+      "propelauth.com",
+      "logto.app"
+    ];
+    const REDIRECT_PARAM_KEYS = [
+      "redirect_uri",
+      "redirect_url",
+      "callback",
+      "callback_url",
+      "returnTo",
+      "return_to",
+      "post_login_redirect_uri",
+      "continue",
+      "next",
+      "client_url"
+    ];
+    const isHostedIdpHost = (h) => {
+      const clean = String(h || "").toLowerCase().replace(/^www\./, "");
+      if (!clean) return false;
+      return HOSTED_IDP_SUFFIXES.some(sfx => clean === sfx || clean.endsWith("." + sfx));
+    };
+    const isGenericReferrerHost = (h) => {
+      const clean = String(h || "").toLowerCase().replace(/^www\./, "");
+      return /^(?:google\.[a-z.]+|bing\.com|duckduckgo\.com|yahoo\.com|gmail\.com|mail\.google\.com|outlook\.[a-z.]+|mail\.[a-z0-9.-]+)$/i.test(clean);
+    };
+    const extractPublicHost = (rawUrl) => {
+      if (!rawUrl || typeof rawUrl !== "string") return "";
+      let trimmed = rawUrl.trim();
+      if (!/^https?:\/\//i.test(trimmed)) return "";
+      try {
+        const parsed = new URL(trimmed);
+        const h = (parsed.hostname || "").toLowerCase().replace(/^www\./, "");
+        if (!h || !h.includes(".")) return "";
+        if (h === "localhost" || h === "127.0.0.1" || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(h) || h.includes(":")) return "";
+        if (isHostedIdpHost(h)) return "";
+        return h;
+      } catch (e) {
+        return "";
+      }
+    };
+
     try {
       if (window.top && window.top !== window.self && window.top.location.hostname) {
         const topHost = window.top.location.hostname.replace(/^www\./, "");
         if (topHost && topHost !== "localhost" && topHost !== "127.0.0.1") {
           // If frame domain is generic auth widget, prefer topHost
-          if (["auth0.com", "clerk.dev", "supabase.co", "firebaseapp.com"].some(d => window.location.hostname.includes(d))) {
+          if (["auth0.com", "clerk.dev", "supabase.co", "firebaseapp.com"].some(d => window.location.hostname.includes(d)) || isHostedIdpHost(window.location.hostname)) {
             return topHost;
           }
         }
@@ -188,6 +245,47 @@
     } catch (e) {}
 
     const host = (typeof window !== "undefined" && window.location && window.location.hostname ? window.location.hostname : "").replace(/^www\./, "");
+
+    // Hosted OAuth / IdP Universal Login redirect_uri & referrer target resolution
+    if (isHostedIdpHost(host) && typeof window !== "undefined" && window.location) {
+      const searchStr = window.location.search || "";
+      const hashStr = window.location.hash || "";
+      const hashQueryIdx = hashStr.indexOf("?");
+      const querySources = [searchStr];
+      if (hashQueryIdx !== -1) querySources.push(hashStr.slice(hashQueryIdx));
+
+      for (const qs of querySources) {
+        if (!qs) continue;
+        if (typeof URLSearchParams === "function") {
+          try {
+            const sp = new URLSearchParams(qs);
+            for (const key of REDIRECT_PARAM_KEYS) {
+              const val = sp.get(key);
+              const candidate = extractPublicHost(val);
+              if (candidate) return candidate;
+            }
+          } catch (e) {}
+        } else {
+          for (const key of REDIRECT_PARAM_KEYS) {
+            const re = new RegExp("[?&]" + key + "=([^&#]+)", "i");
+            const m = qs.match(re);
+            if (m && m[1]) {
+              try {
+                const candidate = extractPublicHost(decodeURIComponent(m[1]));
+                if (candidate) return candidate;
+              } catch (e) {}
+            }
+          }
+        }
+      }
+
+      if (typeof document !== "undefined" && document.referrer) {
+        const refHost = extractPublicHost(document.referrer);
+        if (refHost && !isGenericReferrerHost(refHost)) {
+          return refHost;
+        }
+      }
+    }
 
     // Cloudflare Access domain sniffing: on *.cloudflareaccess.com or /cdn-cgi/access/, check for target service domain in DOM
     if (host.endsWith("cloudflareaccess.com") || (typeof window !== "undefined" && window.location && window.location.pathname && window.location.pathname.startsWith("/cdn-cgi/access/"))) {
@@ -222,17 +320,75 @@
     return host || "localhost";
   }
 
+  function detectTargetDomainInfo() {
+    const domain = detectTargetDomain();
+    const frameHost = (typeof window !== "undefined" && window.location && window.location.hostname ? window.location.hostname : "").replace(/^www\./, "") || domain;
+    let domainSource = "page_host";
+    const hostedSuffixes = [
+      "auth0.com", "clerk.accounts.dev", "clerk.dev", "amazoncognito.com",
+      "okta.com", "oktapreview.com", "okta-emea.com", "authkit.app",
+      "kinde.com", "supabase.co", "firebaseapp.com", "b2clogin.com",
+      "onelogin.com", "frontegg.com", "descope.com", "stytch.com",
+      "propelauth.com", "logto.app"
+    ];
+    const isIdp = hostedSuffixes.some(sfx => frameHost.toLowerCase() === sfx || frameHost.toLowerCase().endsWith("." + sfx));
+    try {
+      if (window.top && window.top !== window.self && window.top.location.hostname) {
+        const topHost = window.top.location.hostname.replace(/^www\./, "");
+        if (topHost && topHost === domain && topHost !== frameHost) {
+          return { domain, frame_host: frameHost, domain_source: "top_frame" };
+        }
+      }
+    } catch (e) {}
+    const pathname = (typeof window !== "undefined" && window.location && window.location.pathname) || "";
+    const url = (typeof window !== "undefined" && window.location && window.location.href) || "";
+    if (domain !== frameHost) {
+      if (isIdp) {
+        const searchAndHash = `${(window.location && window.location.search) || ""}&${(window.location && window.location.hash) || ""}`;
+        const hasRedirectParam = /(?:redirect_uri|redirect_url|callback|callback_url|returnTo|return_to|post_login_redirect_uri|continue|next|client_url)=/i.test(searchAndHash);
+        if (hasRedirectParam && decodeURIComponentSafe(searchAndHash).toLowerCase().includes(domain.toLowerCase())) {
+          domainSource = "oauth_redirect_uri";
+        } else if (typeof document !== "undefined" && document.referrer && document.referrer.toLowerCase().includes(domain.toLowerCase())) {
+          domainSource = "oauth_referrer";
+        } else {
+          domainSource = "oauth_redirect_uri";
+        }
+      } else if (frameHost.endsWith("cloudflareaccess.com") || pathname.startsWith("/cdn-cgi/access/")) {
+        domainSource = "cloudflare_access_dom";
+      } else if (/(?:login|verify-code)\/[a-zA-Z0-9\-]+\.[a-zA-Z0-9\.\-]+/i.test(url)) {
+        domainSource = "url_path";
+      }
+    }
+    return { domain, frame_host: frameHost, domain_source: domainSource };
+
+    function decodeURIComponentSafe(s) {
+      try { return decodeURIComponent(s); } catch (e) { return s; }
+    }
+  }
+
   // Extract concise brand/title context hint from page DOM (helps reconcile custom/self-hosted domains with brand emails)
   function detectPageBrandHint() {
     try {
       if (typeof document === "undefined") return "";
-      const host = (typeof window !== "undefined" && window.location && window.location.hostname ? window.location.hostname : "").toLowerCase();
+      const host = (typeof window !== "undefined" && window.location && window.location.hostname ? window.location.hostname : "").toLowerCase().replace(/^www\./, "");
       const pathname = (typeof window !== "undefined" && window.location && window.location.pathname ? window.location.pathname : "").toLowerCase();
       const isCloudflareAccess = host.endsWith("cloudflareaccess.com") || pathname.startsWith("/cdn-cgi/access/");
+      const hostedSuffixes = [
+        "auth0.com", "clerk.accounts.dev", "clerk.dev", "amazoncognito.com",
+        "okta.com", "oktapreview.com", "okta-emea.com", "authkit.app",
+        "kinde.com", "supabase.co", "firebaseapp.com", "b2clogin.com",
+        "onelogin.com", "frontegg.com", "descope.com", "stytch.com",
+        "propelauth.com", "logto.app"
+      ];
+      const matchedIdpSuffix = hostedSuffixes.find(sfx => host === sfx || host.endsWith("." + sfx)) || "";
+      const isGenericIdpTitle = (txt) => (
+        (isCloudflareAccess && /\bcloudflare\s*access\b/i.test(txt)) ||
+        (Boolean(matchedIdpSuffix) && (/\b(?:sign\s*in|log\s*in)\s+with\s+auth0\b/i.test(txt) || /^auth0$/i.test(txt)))
+      );
       const parts = [];
       if (document.title && typeof document.title === "string") {
         const cleanTitle = document.title.trim();
-        if (cleanTitle && !(isCloudflareAccess && /\bcloudflare\s*access\b/i.test(cleanTitle))) {
+        if (cleanTitle && !isGenericIdpTitle(cleanTitle)) {
           parts.push(cleanTitle);
         }
       }
@@ -240,10 +396,24 @@
         const headings = document.querySelectorAll('h1, h2, h3, [data-slot="card-title"], [class*="card-title" i], .Headline');
         for (const el of headings) {
           const txt = (el.textContent || "").trim().replace(/\s+/g, " ");
-          if (isCloudflareAccess && /\bcloudflare\s*access\b/i.test(txt)) continue;
+          if (isGenericIdpTitle(txt)) continue;
           if (txt && txt.length >= 2 && txt.length <= 80 && !parts.includes(txt)) {
             parts.push(txt);
             if (parts.length >= 3) break;
+          }
+        }
+      }
+      // Include hosted-IdP tenant slug when detectTargetDomain() resolved to an external app domain
+      if (matchedIdpSuffix && typeof detectTargetDomain === "function") {
+        const resolved = String(detectTargetDomain() || "").toLowerCase().replace(/^www\./, "");
+        if (resolved && resolved !== host) {
+          const skipLabels = new Set(["us", "eu", "au", "jp", "uk", "ca", "ap", "login", "auth", "accounts", "idp", "sso", "www", "dev", "prod", "staging", "app"]);
+          const prefix = host.slice(0, host.length - matchedIdpSuffix.length).replace(/\.$/, "");
+          for (const lbl of prefix.split(".")) {
+            const cleanLbl = lbl.trim().toLowerCase();
+            if (cleanLbl.length >= 3 && !skipLabels.has(cleanLbl) && !parts.includes(cleanLbl)) {
+              parts.push(cleanLbl);
+            }
           }
         }
       }
@@ -624,6 +794,9 @@
       if (!label || label.length > 100) continue;
       if (negative.test(label)) continue;
       if (positive.test(label)) return el;
+      const clsStr = typeof el.className === "string" ? el.className : ((typeof el.getAttribute === "function" ? el.getAttribute("class") : "") || "");
+      const isAuth0AltLink = /(?:^|\s)auth0-lock-alternative-link(?:\s|$)/i.test(clsStr) || (typeof el.matches === "function" && (() => { try { return el.matches(".auth0-lock-alternative-link"); } catch (e) { return false; } })());
+      if (isAuth0AltLink && /(?:did\s+not|didn['’]?t)\s+(?:get|receive)\s+(?:the|a)\s+code/i.test(label)) return el;
     }
     return null;
   }
@@ -998,19 +1171,21 @@
         '.text-danger',
         '.text-destructive',
         '.invalid-feedback',
+        '.auth0-global-message-error',
+        '.auth0-lock-error-msg',
         '#error',
         '#login-error',
         '.login-error'
       ];
-      const errorTextRegex = /(?:incorrect|invalid|wrong|expired|failed|not\s*valid|has\s*expired)\s*(?:or\s+expired\s+)?(?:verification\s*|security\s*|auth\s*|login\s*|one-time\s*)?(?:code|passcode|token|pin|otp)?|(?:code|passcode|token|pin|otp)\s*(?:is\s*)?(?:incorrect|invalid|wrong|expired|not\s*valid|has\s*expired)|(?:that\s+account\s+)?does\s+not\s+have\s+access|unauthorized|验证码.*?(?:错误|不正确|有误|已过期|无效)|認証コード.*?(?:正しくありません|無効|切れています)/i;
+      const errorTextRegex = /(?:incorrect|invalid|wrong|expired|failed|not\s*valid|has\s*expired)\s*(?:or\s+expired\s+)?(?:verification\s*|security\s*|auth\s*|login\s*|one-time\s*)?(?:code|passcode|token|pin|otp)?|wrong\s+email\s+or\s+verification\s+code|(?:code|passcode|token|pin|otp)\s*(?:is\s*)?(?:incorrect|invalid|wrong|expired|not\s*valid|has\s*expired)|(?:that\s+account\s+)?does\s+not\s+have\s+access|unauthorized|验证码.*?(?:错误|不正确|有误|已过期|无效)|認証コード.*?(?:正しくありません|無効|切れています)/i;
       const isStaticResendOrHelpHint = (text, el) => {
         if (!text) return false;
         // Static resend/help prompts on normal OTP forms (e.g. "您的验证码已过期或您没有收到？ 重新发送验证码",
         // "Code expired or didn't receive it? Resend code") must never be misclassified as active auth errors.
-        if (/[?？]/.test(text) && /(?:没收到|没有收到|未收到|重新发送|重发|didn['’]?t\s+(?:receive|get)|not\s+received?|haven['’]?t\s+received|re-?send|或您没有|或未收到)/i.test(text)) {
+        if (/[?？]/.test(text) && /(?:没收到|没有收到|未收到|重新发送|重发|did\s+not\s+(?:get|receive)|didn['’]?t\s+(?:receive|get)|not\s+received?|haven['’]?t\s+received|re-?send|或您没有|或未收到)/i.test(text)) {
           return true;
         }
-        if (/^(?:did\s+your|has\s+your|haven['’]?t\s+received|didn['’]?t\s+(?:receive|get)|如果.*?(?:过期|没收到)|您的验证码已过期或)/i.test(text)) {
+        if (/^(?:did\s+your|has\s+your|haven['’]?t\s+received|did\s+not\s+(?:get|receive)|didn['’]?t\s+(?:receive|get)|如果.*?(?:过期|没收到)|您的验证码已过期或)/i.test(text)) {
           return true;
         }
         if (el && typeof el.querySelector === "function") {
@@ -1042,6 +1217,7 @@
         const text = (el.textContent || "").trim();
         if (text.length > 0 && text.length < 150 && !isStaticResendOrHelpHint(text, el)) {
           if (/incorrect\s*code(?:,\s*please\s*try\s*again)?/i.test(text) ||
+              /wrong\s+email\s+or\s+verification\s+code/i.test(text) ||
               /invalid\s*(?:or\s+expired\s+)?(?:two-factor|verification|login|authentication|security)?\s*(?:code|otp)/i.test(text) ||
               /(?:code|otp)\s+(?:is\s+)?(?:invalid|incorrect|expired)/i.test(text) ||
               /(?:that\s+account\s+)?does\s+not\s+have\s+access/i.test(text) ||
@@ -1248,19 +1424,19 @@
     const parsedMaxLen = parseInt(maxLenVal, 10);
     const parsedSize = parseInt(sizeVal, 10);
     const isShortCodeLen = (isNaN(parsedMaxLen) || (parsedMaxLen > 0 && parsedMaxLen <= 8)) && (isNaN(parsedSize) || (parsedSize > 0 && parsedSize <= 8));
-    const isUnambiguousCodeIdOrName = /^(?:code|pin)$/i.test(name) || /^(?:code|pin)$/i.test(id) || /(?:^|[\W_])(?:code|pin)(?:[\W_]|$)/i.test(name) || /(?:^|[\W_])(?:code|pin)(?:[\W_]|$)/i.test(id) || /(?:^|[\W_]|(?<=[a-z])(?=[A-Z]))(?:code|pin|otp)[-_ ]*input/i.test(className);
+    const isUnambiguousCodeIdOrName = /^(?:code|vcode|pin)$/i.test(name) || /^(?:code|vcode|pin)$/i.test(id) || /(?:^|[\W_])(?:code|vcode|pin)(?:[\W_]|$)/i.test(name) || /(?:^|[\W_])(?:code|vcode|pin)(?:[\W_]|$)/i.test(id) || /(?:^|[\W_]|(?<=[a-z])(?=[A-Z]))(?:(?:code|pin|otp)[-_ ]*input|input[-_ ]*code)/i.test(className);
 
     let isInAuthOrVerificationContext = false;
     try {
       const formEl = el.form || (el.closest ? el.closest("form") : null);
       if (formEl) {
         const formMeta = `${formEl.id || ""} ${typeof formEl.className === "string" ? formEl.className : ""} ${formEl.action || ""}`.toLowerCase();
-        if (/(?:verify|verification|auth|login|otp|two[-_ ]*factor|2fa|totp|security|code|cloudflare|access)/i.test(formMeta)) {
+        if (/(?:verify|verification|auth0[-_ ]*lock|auth|login|otp|two[-_ ]*factor|2fa|totp|security|code|cloudflare|access)/i.test(formMeta)) {
           isInAuthOrVerificationContext = true;
         }
       }
       if (!isInAuthOrVerificationContext && el.closest) {
-        const containerEl = el.closest("[class*='verify' i], [class*='auth' i], [class*='login' i], [class*='otp' i], [class*='2fa' i], [class*='code' i], [id*='verify' i], [id*='auth' i]");
+        const containerEl = el.closest("[class*='verify' i], [class*='auth0-lock' i], [class*='auth' i], [class*='login' i], [class*='otp' i], [class*='2fa' i], [class*='code' i], [id*='verify' i], [id*='auth' i]");
         if (containerEl) {
           isInAuthOrVerificationContext = true;
         }
@@ -1543,8 +1719,8 @@
 
     const hasExplicitEmailContext = isCloudflareAccess
       || /(?:email[-_ ]*(?:verification[-_ ]*|auth(?:entication)?[-_ ]*|login[-_ ]*|security[-_ ]*)?(?:code|otp|pin|token|passcode)|code[-_ ]*sent[-_ ]*to[-_ ]*email|邮箱验证码|邮件验证码|邮箱校验码|邮件校验码|メールアドレス認証)/i.test(combined)
-      || /(?:check\s+your\s+email(?:\s+inbox)?|sent\s+(?:it\s+|a\s+code\s+|the\s+code\s+)?to\s+your\s+email|we\s+(?:just\s+|have\s+)?emailed\s+(?:you|(?:the\s+|a\s+|your\s+)?(?:\d+[- ]*(?:digit|char(?:acter)?|letter)\s+)?(?:verification\s+|authentication\s+|security\s+|login\s+|one[-_ ]*time\s+)?(?:code|passcode|pin|otp)(?:\s+to)?)|email\s+with\s+a\s+(?:verification\s+|authentication\s+|security\s+|login\s+)?code|enter\s+the\s+code\s+(?:sent|emailed)\s+to\s+your\s+email|发送(?:至|到).*?邮箱|已向.*?邮箱.*?发送|邮箱中的验证码|查收.*?邮件|查收.*?邮箱|メール(?:アドレス)?に.*?送信|メールに記載された)/i.test(containerPrimaryText)
-      || /(?:(?:sent|emailed)\s+(?:the\s+|a\s+|your\s+)?(?:\d+[- ]*(?:digit|char(?:acter)?|letter)\s+)?(?:verification\s+|authentication\s+|security\s+|login\s+|device\s+|auth\s+|one[-_ ]*time\s+)?(?:code|passcode|pin|otp|email)\s+to|(?:verification|authentication|security|confirmation)\s+code\s+(?:sent|emailed)\s+to|已(?:将.*?验证码)?发送(?:至|到)|已向)\s*:?\s*[^\s,;:]{1,64}@[^\s,;:]{1,64}/i.test(containerPrimaryText)
+      || /(?:check\s+your\s+email(?:\s+inbox)?|sent\s+(?:it\s+|a\s+code\s+|the\s+code\s+)?to\s+your\s+email|we\s+(?:just\s+|have\s+)?emailed\s+(?:you|(?:the\s+|a\s+|your\s+)?(?:\d+[- ]*(?:digit|char(?:acter)?|letter)\s+)?(?:verification\s+|authentication\s+|security\s+|login\s+|one[-_ ]*time\s+)?(?:code|passcode|pin|otp)(?:\s+to)?)|email\s+with\s+(?:a|the)\s+(?:verification\s+|authentication\s+|security\s+|login\s+|one[-_ ]*time\s+)?(?:code|passcode|pin|otp)|enter\s+the\s+code\s+(?:sent|emailed)\s+to\s+your\s+email|发送(?:至|到).*?邮箱|已向.*?邮箱.*?发送|邮箱中的验证码|查收.*?邮件|查收.*?邮箱|メール(?:アドレス)?に.*?送信|メールに記載された)/i.test(containerPrimaryText)
+      || /(?:(?:sent|emailed)\s+(?:the\s+|a\s+|your\s+)?(?:\d+[- ]*(?:digit|char(?:acter)?|letter)\s+)?(?:verification\s+|authentication\s+|security\s+|login\s+|device\s+|auth\s+|one[-_ ]*time\s+)?(?:code|passcode|pin|otp|email)\s+to|(?:verification|authentication|security|confirmation)\s+code\s+(?:sent|emailed)\s+to|email\s+with\s+(?:a|the)\s+[\w\s-]{0,30}(?:code|passcode|pin|otp)\s+(?:was|has\s+been)\s+sent\s+to|(?:code|passcode|pin|otp)\s+(?:was|has\s+been)\s+(?:sent|emailed)\s+to|已(?:将.*?验证码)?发送(?:至|到)|已向)\s*:?\s*[^\s,;:]{1,64}@[^\s,;:]{1,64}/i.test(containerPrimaryText)
       || (!hasPhoneOrSmsSignalInContext && /(?:check\s+your\s+inbox|enter\s+the\s+(?:authentication|verification|security|login|confirmation)\s+code\s+you\s+have\s+received)/i.test(containerPrimaryText));
 
     // =========================================================================
@@ -1604,7 +1780,7 @@
     }
 
     // C3. Enclosing modal/form/container prompts for Phone login or SMS verification
-    if ((/(?:sent\s+(?:a\s+)?(?:\d+[- ]*(?:digit|char)\s+)?(?:verification\s+|security\s+|login\s+|one[-_ ]*time\s+)?(?:code|otp|pin|passcode)\s+(?:via\s+sms|by\s+sms|via\s+text|by\s+text|to\s+your\s+(?:phone|mobile|cell)|via\s+whatsapp)|(?:verification|security|login|confirmation)\s+code\s+sent\s+(?:via\s+sms|by\s+sms|to\s+your\s+(?:phone|mobile))|we\s+(?:just\s+)?texted\s+(?:a\s+code|you)|we\s+sent\s+(?:an\s+sms|a\s+text\s+message)|text\s+message\s+sent\s+to|sms\s+sent\s+to|enter\s+the\s+(?:\d+[- ]*digit\s+)?code\s+sent\s+to\s+your\s+(?:phone|mobile|number)|check\s+your\s+(?:phone|mobile|text\s+messages|sms)\s+for\s+(?:a\s+|the\s+)?(?:verification\s+|security\s+|login\s+)?code|(?:phone|mobile|sms)\s+(?:number\s+)?(?:login|sign\s*in|verification|verify)|(?:log\s*in|sign\s*in|continue)\s+with\s+(?:your\s+)?(?:phone|mobile|sms)|verify\s+your\s+(?:phone|mobile)(?:\s+number)?|enter\s+your\s+(?:phone|mobile)\s+number|send\s+(?:code\s+via\s+|via\s+)?sms|get\s+sms\s+code|whatsapp\s+(?:verification|code|otp)|手机号登录|手机登录|手机号码登录|手机快捷登录|手机号快捷登录|短信登录|短信验证码登录|手机验证码登录|手机号一键登录|手机号注册|手机注册|手机安全验证|手机验证|短信验证|验证手机号|验证手机号码|绑定手机|绑定手机号|更换手机|更换手机号|修改手机号|输入手机号|请输入手机号|请填写手机号|请输入手机号码|输入手机号码|获取短信验证码|发送短信验证码|重新获取短信|短信验证码|手机验证码|短信校验码|手机校验码|语音验证码|已将(?:短信)?验证码发送至|短信验证码已发送|验证码已发送至手机|已发送(?:短信)?至\s*(?:\+\d|\d{3})|已向(?:您的)?手机|发送(?:至|到)(?:您的)?手机|手机收到的验证码|查收短信|短信中的验证码|電話番号でログイン|電話番号認証|携帯電話番号を入力|SMSで(?:認証|送信)|ショートメッセージ|전화번호\s*로그인|휴대폰\s*(?:번호\s*)?(?:로그인|인증)|문자\s*인증|휴대폰\s*번호를\s*입력|đăng\s*nhập\s*bằng\s*số\s*điện\s*thoại|xác\s*thực\s*số\s*điện\s*thoại|nhập\s*số\s*điện\s*thoại|gửi\s*mã\s*qua\s*sms|เข้าสู่ระบบด้วยเบอร์โทรศัพท์|ยืนยันเบอร์โทรศัพท์|กรอกเบอร์โทรศัพท์)/i.test(`${containerPrimaryText} ${formMetaText}`)
+    if ((/(?:(?:an?\s+)?(?:sms|text\s+message)\s+with\s+(?:a|the)\s+(?:verification\s+|authentication\s+|security\s+|login\s+|one[-_ ]*time\s+)?(?:code|passcode|pin|otp)|(?:sms|text\s+message)\s+(?:with\s+[^\n.]{0,40}\s+)?(?:was|has\s+been)\s+sent\s+to|sent\s+(?:a\s+)?(?:\d+[- ]*(?:digit|char)\s+)?(?:verification\s+|security\s+|login\s+|one[-_ ]*time\s+)?(?:code|otp|pin|passcode)\s+(?:via\s+sms|by\s+sms|via\s+text|by\s+text|to\s+your\s+(?:phone|mobile|cell)|via\s+whatsapp)|(?:verification|security|login|confirmation)\s+code\s+sent\s+(?:via\s+sms|by\s+sms|to\s+your\s+(?:phone|mobile))|we\s+(?:just\s+)?texted\s+(?:a\s+code|you)|we\s+sent\s+(?:an\s+sms|a\s+text\s+message)|text\s+message\s+sent\s+to|sms\s+sent\s+to|enter\s+the\s+(?:\d+[- ]*digit\s+)?code\s+sent\s+to\s+your\s+(?:phone|mobile|number)|check\s+your\s+(?:phone|mobile|text\s+messages|sms)\s+for\s+(?:a\s+|the\s+)?(?:verification\s+|security\s+|login\s+)?code|(?:phone|mobile|sms)\s+(?:number\s+)?(?:login|sign\s*in|verification|verify)|(?:log\s*in|sign\s*in|continue)\s+with\s+(?:your\s+)?(?:phone|mobile|sms)|verify\s+your\s+(?:phone|mobile)(?:\s+number)?|enter\s+your\s+(?:phone|mobile)\s+number|send\s+(?:code\s+via\s+|via\s+)?sms|get\s+sms\s+code|whatsapp\s+(?:verification|code|otp)|手机号登录|手机登录|手机号码登录|手机快捷登录|手机号快捷登录|短信登录|短信验证码登录|手机验证码登录|手机号一键登录|手机号注册|手机注册|手机安全验证|手机验证|短信验证|验证手机号|验证手机号码|绑定手机|绑定手机号|更换手机|更换手机号|修改手机号|输入手机号|请输入手机号|请填写手机号|请输入手机号码|输入手机号码|获取短信验证码|发送短信验证码|重新获取短信|短信验证码|手机验证码|短信校验码|手机校验码|语音验证码|已将(?:短信)?验证码发送至|短信验证码已发送|验证码已发送至手机|已发送(?:短信)?至\s*(?:\+\d|\d{3})|已向(?:您的)?手机|发送(?:至|到)(?:您的)?手机|手机收到的验证码|查收短信|短信中的验证码|電話番号でログイン|電話番号認証|携帯電話番号を入力|SMSで(?:認証|送信)|ショートメッセージ|전화번호\s*로그인|휴대폰\s*(?:번호\s*)?(?:로그인|인증)|문자\s*인증|휴대폰\s*번호를\s*입력|đăng\s*nhập\s*bằng\s*số\s*điện\s*thoại|xác\s*thực\s*số\s*điện\s*thoại|nhập\s*số\s*điện\s*thoại|gửi\s*mã\s*qua\s*sms|เข้าสู่ระบบด้วยเบอร์โทรศัพท์|ยืนยันเบอร์โทรศัพท์|กรอกเบอร์โทรศัพท์)/i.test(`${containerPrimaryText} ${formMetaText}`)
         || /(?:sent\s+(?:a\s+)?(?:[\w-]+\s+){0,4}(?:code|otp|pin|passcode)\s+to|code\s+sent\s+to|发送(?:至|到)|已发送(?:至|到)?|已向)\s*:?\s*(?:\+\d{1,4}[\s-]*)?(?:\d{2,4}[\s-]*\*{3,}[\s-]*\d{2,4}|\*{3,}[\s-]*\*{3,}[\s-]*\d{3,4}|1[3-9]\d\*{4}\d{4})/i.test(containerPrimaryText)
         || /(?:^|[\s(])(?:\+86|\+852|\+853|\+886)(?:[\s)]|$)[\s\S]{0,120}(?:验证码|获取验证码)/i.test(containerPrimaryText))
         && !hasExplicitEmailContext) {
@@ -1654,8 +1830,8 @@
     const isExplicitOtpMarker = /(?:two[-_ ]*factor|twofa|second[-_ ]*factor|one[-_ ]*time|mfa)[-_ ]*(?:code|passcode|pin\b|token)/i.test(combined)
       || /(?:verification|verify|auth(?:entication)?|login|device|email|confirm(?:ation)?)[-_ ]*(?:verification[-_ ]*|authentication[-_ ]*)?(?:code|passcode|pin\b|token)/i.test(combined)
       || /(?:devicecode|device_code|twofactorauthcode|twofactorcode|twofacode|otpcode|email_code|authenticationcode|authentication_code|confirmationcode|confirmation_code)/i.test(combined)
-      || /(?:^|[\W_])(?:otp|passcode)(?:[\W_]|$)/i.test(name)
-      || /(?:^|[\W_])(?:otp|passcode)(?:[\W_]|$)/i.test(id)
+      || /(?:^|[\W_])(?:otp|passcode|vcode)(?:[\W_]|$)/i.test(name)
+      || /(?:^|[\W_])(?:otp|passcode|vcode)(?:[\W_]|$)/i.test(id)
       || /(?:验证码|校验码|动态码|授权码|認証コード|確認コード|ワンタイム|mã\s*xác\s*thực|mã\s*xác\s*minh|mã\s*otp|รหัส\s*otp|รหัสยืนยัน)/i.test(combined)
       || isUnambig;
 
@@ -1851,7 +2027,7 @@
       } catch (e) {}
 
       const textSample = `${name} ${id} ${placeholder} ${aria} ${title} ${className} ${labelText}`;
-      if (/(?:verification|verify|two[-_ ]*factor|twofa|2fa|\bmfa\b|totp|otp|passcode|one[-_ ]*time|6-digit|4-digit|8-digit|6-char(?:acter)?|6-letter|4-char(?:acter)?|8-char(?:acter)?|alphanumeric[-_ ]*code|email[-_ ]*code|security[-_ ]*code|auth(?:entication)?[-_ ]*code|confirm(?:ation)?[-_ ]*code|login[-_ ]*code|device[-_ ]*code|code[-_ ]*input|pin[-_ ]*input|otp[-_ ]*input|codeinput|验证码|校验码|动态码|安全码|驗證碼|校驗碼|動態碼|安全碼|ワンタイム|認証コード|確認コード|セキュリティコード|인증번호|인증코드|확인코드|보안코드|código|codigo|verificación|verificacion|seguridad|confirmación|vérification|sécurité|verifizierung|bestätigung|sicherheit|einmalpasswort|подтверждения|верификации|безопасности|mã\s*xác\s*thực|mã\s*otp|รหัส\s*otp|รหัสยืนยัน|kode\s*verifikasi|رمز\s*التحقق|सत्यापन)/i.test(textSample) || /(?:(?:sent|emailed)\s+(?:the\s+|a\s+)?(?:code\s+)?to\s*(?:your\s*)?(?:email|device)|check\s*your\s*(?:email|inbox)|enter\s*the\s*(?:authentication|verification|security|login)\s*code\s*you\s*have\s*received|보낸|전송|enviado|envoyé|gesendet|отправлен)/i.test(textSample)) {
+      if (/(?:verification|verify|two[-_ ]*factor|twofa|2fa|\bmfa\b|totp|otp|\bvcode\b|passcode|one[-_ ]*time|6-digit|4-digit|8-digit|6-char(?:acter)?|6-letter|4-char(?:acter)?|8-char(?:acter)?|alphanumeric[-_ ]*code|email[-_ ]*code|security[-_ ]*code|auth(?:entication)?[-_ ]*code|confirm(?:ation)?[-_ ]*code|login[-_ ]*code|device[-_ ]*code|your\s+code|auth0[-_ ]*lock[-_ ]*input[-_ ]*code|input[-_ ]*code|code[-_ ]*input|pin[-_ ]*input|otp[-_ ]*input|codeinput|验证码|校验码|动态码|安全码|驗證碼|校驗碼|動態碼|安全碼|ワンタイム|認証コード|確認コード|セキュリティコード|인증번호|인증코드|확인코드|보안코드|código|codigo|verificación|verificacion|seguridad|confirmación|vérification|sécurité|verifizierung|bestätigung|sicherheit|einmalpasswort|подтверждения|верификации|безопасности|mã\s*xác\s*thực|mã\s*otp|รหัส\s*otp|รหัสยืนยัน|kode\s*verifikasi|رمز\s*التحقق|सत्यापन)/i.test(textSample) || /(?:(?:sent|emailed)\s+(?:the\s+|a\s+)?(?:code\s+)?to\s*(?:your\s*)?(?:email|device)|check\s*your\s*(?:email|inbox)|enter\s*the\s*(?:authentication|verification|security|login)\s*code\s*you\s*have\s*received|보낸|전송|enviado|envoyé|gesendet|отправлен)/i.test(textSample)) {
         return true;
       }
 
@@ -1865,6 +2041,14 @@
           if (/(?:^|[\W_])(?:browser_auth|two[-_ ]*factor[-_ ]*code|totp[-_ ]*code|verify[-_ ]*code|verification[-_ ]*code|code[-_ ]*auth(?:entication)?|auth(?:entication)?[-_ ]*code|enter[-_ ]*otp|mfa|2fa|cloudflare|access|login|signin)(?:[\W_]|$)/i.test(`${action} ${fId} ${fCls}`)) {
             return true;
           }
+          const formText = (form.textContent || "").slice(0, 1200);
+          if (/(?:auth0[-_ ]*lock)/i.test(fCls) && /(?:an?\s+)?email\s+with\s+(?:a|the)\s+(?:[\w-]+\s+){0,2}code\s+(?:was|has\s+been)\s+sent/i.test(formText)) {
+            return true;
+          }
+        }
+        const widget = el.closest ? el.closest(".auth0-lock-widget") : null;
+        if (widget && /(?:an?\s+)?email\s+with\s+(?:a|the)\s+(?:[\w-]+\s+){0,2}code\s+(?:was|has\s+been)\s+sent/i.test((widget.textContent || "").slice(0, 1200))) {
+          return true;
         }
       } catch (e) {}
 
@@ -1919,6 +2103,8 @@
       'input[name*="device-code" i]',
       'input[name*="device_code" i]',
       'input[name*="otp" i]',
+      'input[name="vcode" i]',
+      'input[name*="vcode" i]',
       'input[name*="passcode" i]',
       'input[name*="verification_code" i]',
       'input[name*="verification-code" i]',
@@ -1956,6 +2142,7 @@
       'input[id*="device-code" i]',
       'input[id*="device_code" i]',
       'input[id*="otp" i]',
+      'input[id*="vcode" i]',
       'input[id*="passcode" i]',
       'input[id*="verification_code" i]',
       'input[id*="verification-code" i]',
@@ -2035,6 +2222,7 @@
       'input[class*="CodeInput" i]',
       'input[class*="code-input" i]',
       'input[class*="code_input" i]',
+      'input[class*="auth0-lock-input-code" i]',
       'input[class*="mfa-code" i]',
       'input[class*="mfa_code" i]'
     ];
@@ -2067,7 +2255,9 @@
       'input[name="code" i]',
       'input[name="pin" i]',
       'input#code',
-      'input#pin'
+      'input#pin',
+      'input[placeholder="your code" i]',
+      'input[class*="input-code" i]'
     ];
     for (const sel of genericSelectors) {
       const matches = Array.from(document.querySelectorAll(sel))
@@ -2154,7 +2344,7 @@
       ? `${window.location.pathname || ""} ${window.location.search || ""}`
       : "";
     const authFormContextRegex = /(?:^|[\W_])(?:browser_auth|two[-_ ]*factor[-_ ]*code|second[-_ ]?factor|verify[-_ ]*code|verification[-_ ]*code|code[-_ ]*auth(?:entication)?|auth(?:entication)?[-_ ]*code|enter[-_ ]*otp|mfa|2fa)(?:[\W_]|$)/i;
-    const verificationContainerHeadingRegex = /(?:enter\s+(?:your\s+|the\s+)?(?:\d+[- ]*(?:digit|char(?:acter)?|letter)\s+)?(?:verification|security|login|authentication|confirmation|one[-_ ]*time|email|mfa|2fa|two[-_ ]*factor)\s*(?:code|passcode|pin|otp)|verification\s+code|authentication\s+code|confirmation\s+code|security\s+code|one[-_ ]*time\s+(?:code|passcode|password)|we\s+(?:just\s+|have\s+)?(?:emailed|sent)\s+(?:the\s+|a\s+|your\s+)?(?:\d+[- ]*(?:digit|char(?:acter)?|letter)\s+)?(?:verification\s+|security\s+|login\s+)?(?:code|passcode|pin|otp)\s+to|check\s+your\s+(?:email|inbox)|didn['’]?t\s+(?:get|receive)\s+(?:a\s+|the\s+)?code|输入.*?(?:验证码|校验码|动态码)|邮箱验证码|認証コード|ワンタイム|인증번호|인증코드|mã\s*xác\s*(?:thực|minh)|รหัสยืนยัน)/i;
+    const verificationContainerHeadingRegex = /(?:enter\s+(?:your\s+|the\s+)?(?:\d+[- ]*(?:digit|char(?:acter)?|letter)\s+)?(?:verification|security|login|authentication|confirmation|one[-_ ]*time|email|mfa|2fa|two[-_ ]*factor)\s*(?:code|passcode|pin|otp)|verification\s+code|authentication\s+code|confirmation\s+code|security\s+code|one[-_ ]*time\s+(?:code|passcode|password)|we\s+(?:just\s+|have\s+)?(?:emailed|sent)\s+(?:the\s+|a\s+|your\s+)?(?:\d+[- ]*(?:digit|char(?:acter)?|letter)\s+)?(?:verification\s+|security\s+|login\s+)?(?:code|passcode|pin|otp)\s+to|(?:an?\s+)?email\s+with\s+(?:the|a)\s+(?:verification\s+|security\s+|login\s+|authentication\s+)?(?:code|passcode|pin|otp)\s+(?:was|has\s+been)\s+sent|check\s+your\s+(?:email|inbox)|(?:did\s+not|didn['’]?t)\s+(?:get|receive)\s+(?:a\s+|the\s+)?code|输入.*?(?:验证码|校验码|动态码)|邮箱验证码|認証コード|ワンタイム|인증번호|인증코드|mã\s*xác\s*(?:thực|minh)|รหัสยืนยัน)/i;
     const isSearchOrChromeForm = (form) => {
       if (!form) return true;
       if (form.closest && form.closest("header, nav, footer, aside, [role='navigation'], [role='search']")) return true;
@@ -2564,7 +2754,7 @@
     );
 
     const selectors = ['input#login-email', 'input#email', 'input[name="email"]', 'input[type="email"]', 'input[autocomplete="email"]', '.EmailInput'];
-    const emailOtpStepRegex = /(?:enter\s+your\s+email\s+to\s+get\s+a\s+(?:login\s+|verification\s+|one-time\s+)?code|get\s+a\s+(?:login\s+|verification\s+|one-time\s+)?code|send\s+(?:a\s+|me\s+a\s+)?(?:login\s+|verification\s+|one-time\s+|security\s+)?code|email\s+(?:you\s+|me\s+)?a\s+(?:login\s+|verification\s+|one-time\s+)?code|sign\s+in\s+with\s+(?:email\s+)?code|continue\s+with\s+email\s+code|receive\s+a\s+(?:login\s+|verification\s+)?code|we(?:'ll|\s+will)\s+send\s+a\s+(?:login\s+|verification\s+)?code|获取(?:邮箱)?验证码|发送(?:邮箱)?验证码|邮箱验证码登录|发送登录码)/i;
+    const emailOtpStepRegex = /(?:enter\s+your\s+email\s+to\s+(?:get\s+a\s+(?:login\s+|verification\s+|one-time\s+)?code|sign\s+in)|your\s+registered\s+email\s+to\s+log\s+in|or\s+enter\s+your\s+email\s+sign\s+up|get\s+a\s+(?:login\s+|verification\s+|one-time\s+)?code|send\s+(?:a\s+|me\s+a\s+)?(?:login\s+|verification\s+|one-time\s+|security\s+)?code|email\s+(?:you\s+|me\s+)?a\s+(?:login\s+|verification\s+|one-time\s+)?code|sign\s+in\s+with\s+(?:email\s+)?code|continue\s+with\s+email\s+code|receive\s+a\s+(?:login\s+|verification\s+)?code|we(?:'ll|\s+will)\s+send\s+a\s+(?:login\s+|verification\s+)?code|获取(?:邮箱)?验证码|发送(?:邮箱)?验证码|邮箱验证码登录|发送登录码)/i;
     const phoneStepBlockRegex = /(?:手机号登录|手机登录|短信登录|输入手机号|请输入手机号|phone\s+login|sign\s+in\s+with\s+phone|enter\s+your\s+phone)/i;
 
     for (const sel of selectors) {
@@ -2580,7 +2770,7 @@
         if (isCloudflareOrTotpForm) return el;
 
         // Check if this email input belongs to a passwordless Email-OTP login step (no visible password field in same form/card)
-        const cardContainer = el.closest ? el.closest('[data-slot="card"], .card, [role="dialog"], .login-card, .auth-card, main') : null;
+        const cardContainer = el.closest ? el.closest('[data-slot="card"], .card, [role="dialog"], .login-card, .auth-card, .auth0-lock-widget, .auth0-lock-form, main') : null;
         const formContainer = (el.closest ? el.closest('form') : null) || el.form || el.parentElement;
         const scopeContainers = [cardContainer, formContainer].filter(Boolean);
         if (scopeContainers.length === 0) continue;
@@ -2997,7 +3187,7 @@
     });
     if (!diag.disqualified && diag.rule_id === "candidate_passed_disqualification") {
       const affinityCorpus = `${attrs.name} ${attrs.id} ${attrs.placeholder} ${attrs["aria-label"]} ${attrs["data-testid"]} ${attrs.class} ${s.label || s.labelText || ""} ${ctxText} ${host} ${path}`;
-      const hasPositiveAffinity = /(?:verification|verify|two[-_ ]*factor|twofa|2fa|totp|otp|passcode|one[-_ ]*time|6-digit|4-digit|8-digit|6-char(?:acter)?|6-letter|4-char(?:acter)?|8-char(?:acter)?|alphanumeric[-_ ]*code|email[-_ ]*code|security[-_ ]*code|auth(?:entication)?[-_ ]*code|confirm(?:ation)?[-_ ]*code|login[-_ ]*code|device[-_ ]*code|code[-_ ]*input|pin[-_ ]*input|otp[-_ ]*input|codeinput|code[-_ ]*auth(?:entication)?|browser_auth|cdn-cgi\/access|cloudflareaccess|验证码|校验码|动态码|安全码|驗證碼|校驗碼|動態碼|安全碼|ワンタイム|認証コード|確認コード|セキュリティコード|인증번호|인증코드|확인코드|보안코드|código|codigo|verificación|verificacion|seguridad|confirmación|vérification|sécurité|verifizierung|bestätigung|sicherheit|einmalpasswort|подтверждения|верификации|безопасности|mã\s*xác\s*thực|mã\s*otp|รหัส\s*otp|รหัสยืนยัน|kode\s*verifikasi|رمز\s*التحقق|सत्यापन)/i.test(affinityCorpus);
+      const hasPositiveAffinity = /(?:verification|verify|two[-_ ]*factor|twofa|2fa|totp|otp|\bvcode\b|passcode|one[-_ ]*time|6-digit|4-digit|8-digit|6-char(?:acter)?|6-letter|4-char(?:acter)?|8-char(?:acter)?|alphanumeric[-_ ]*code|email[-_ ]*code|security[-_ ]*code|auth(?:entication)?[-_ ]*code|confirm(?:ation)?[-_ ]*code|login[-_ ]*code|device[-_ ]*code|your\s+code|email\s+with\s+(?:the|a)\s+code|input[-_ ]*code|code[-_ ]*input|pin[-_ ]*input|otp[-_ ]*input|codeinput|code[-_ ]*auth(?:entication)?|browser_auth|cdn-cgi\/access|cloudflareaccess|验证码|校验码|动态码|安全码|驗證碼|校驗碼|動態碼|安全碼|ワンタイム|認証コード|確認コード|セキュリティコード|인증번호|인증코드|확인코드|보안코드|código|codigo|verificación|verificacion|seguridad|confirmación|vérification|sécurité|verifizierung|bestätigung|sicherheit|einmalpasswort|подтверждения|верификации|безопасности|mã\s*xác\s*thực|mã\s*otp|รหัส\s*otp|รหัสยืนยัน|kode\s*verifikasi|رمز\s*التحقق|सत्यापन)/i.test(affinityCorpus);
       if (!hasPositiveAffinity) {
         return Object.assign({}, diag, {
           qualified: false,
@@ -3012,8 +3202,16 @@
   }
 
   function diagnosePageDom() {
-    const domain = detectTargetDomain();
-    const frameHost = (typeof window !== "undefined" && window.location && window.location.hostname) ? window.location.hostname : domain;
+    const domainInfo = typeof detectTargetDomainInfo === "function"
+      ? detectTargetDomainInfo()
+      : {
+          domain: detectTargetDomain(),
+          frame_host: (typeof window !== "undefined" && window.location && window.location.hostname) ? window.location.hostname : detectTargetDomain(),
+          domain_source: "page_host"
+        };
+    const domain = domainInfo.domain;
+    const frameHost = domainInfo.frame_host;
+    const domainSource = domainInfo.domain_source;
     const isIframe = (typeof window !== "undefined" && window.top && window.self !== window.top);
     const domainDisabled = typeof isDomainDisabled === "function" ? isDomainDisabled(domain) : false;
     const detectedEmail = typeof resolveDetectedPageEmail === "function"
@@ -3087,6 +3285,7 @@
     return {
       domain,
       frame_host: frameHost,
+      domain_source: domainSource,
       is_iframe: Boolean(isIframe),
       domain_disabled: Boolean(domainDisabled),
       email_only_mode: typeof emailOnlyMode === "boolean" ? emailOnlyMode : true,
@@ -3719,6 +3918,7 @@
       else if (msg.type === "error" && typeof stream.onerror === "function") stream.onerror(msg);
     });
     port.onDisconnect.addListener(() => {
+      void (typeof chrome !== "undefined" && chrome.runtime && chrome.runtime.lastError);
       if (!closed && typeof stream.onerror === "function") stream.onerror({ reason: "disconnected" });
     });
     port.postMessage({ url });
@@ -3969,16 +4169,22 @@
       handleEmailStep(emailInput);
     }
 
-    // Dynamic SPA monitoring: observe DOM changes for OTP or passwordless email fields appearing or disappearing
+    // Dynamic SPA monitoring: observe DOM and visibility/class attribute changes for OTP or passwordless email fields
     let sawEmailStep = Boolean(emailInput);
     let mutationTimer = null;
+    const isInsidePill = (m) => {
+      const node = m && m.target ? (m.target.nodeType === 1 ? m.target : m.target.parentElement) : null;
+      return Boolean(node && node.closest && node.closest("#spark-otp-pill-container"));
+    };
     const observer = new MutationObserver((mutations) => {
       // Ignore mutations inside our own floating pill
-      if (mutations.every(m => m.target && m.target.closest && m.target.closest("#spark-otp-pill-container"))) {
+      if (mutations.every(isInsidePill)) {
         return;
       }
-      if (mutationTimer) clearTimeout(mutationTimer);
+      // Throttle (150ms) rather than reset-debounce so continuous animations cannot starve detection
+      if (mutationTimer) return;
       mutationTimer = setTimeout(() => {
+        mutationTimer = null;
         if (isDomainDisabled(domain) || getStorageItem("spark_otp_dismissed_" + domain) === "1") {
           if (isListening) {
             stopListening();
@@ -4012,10 +4218,15 @@
             renderPill("hidden");
           }
         }
-      }, 120);
+      }, 150);
     });
     if (document.body || document.documentElement) {
-      observer.observe(document.body || document.documentElement, { childList: true, subtree: true });
+      observer.observe(document.body || document.documentElement, {
+        childList: true,
+        subtree: true,
+        attributes: true,
+        attributeFilter: ["style", "class", "hidden", "aria-hidden"]
+      });
     }
   }
 
@@ -4130,6 +4341,18 @@
           return false;
         }
         return false;
+      });
+    }
+
+    // Close any live extension stream port before the page enters bfcache and resume on restore
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("pagehide", () => {
+        stopListening();
+      });
+      window.addEventListener("pageshow", (evt) => {
+        if (evt && evt.persisted) {
+          checkPage();
+        }
       });
     }
 

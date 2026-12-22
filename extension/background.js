@@ -70,16 +70,25 @@ function isDaemonUrl(url) {
 chrome.runtime.onConnect.addListener((port) => {
   if (port.name !== "spark-otp-stream") return;
   const ctrl = new AbortController();
-  port.onDisconnect.addListener(() => ctrl.abort());
+  let disconnected = false;
+  const safePost = (payload) => {
+    if (disconnected || ctrl.signal.aborted) return;
+    try { port.postMessage(payload); } catch (_) { disconnected = true; ctrl.abort(); }
+  };
+  port.onDisconnect.addListener(() => {
+    void (chrome.runtime && chrome.runtime.lastError);
+    disconnected = true;
+    ctrl.abort();
+  });
   port.onMessage.addListener(async (msg) => {
     if (!msg || typeof msg.url !== "string" || !isDaemonUrl(msg.url)) {
-      port.postMessage({ type: "error", reason: "forbidden_host" });
+      safePost({ type: "error", reason: "forbidden_host" });
       return;
     }
     try {
       const res = await fetch(msg.url, { signal: ctrl.signal, cache: "no-store", headers: { Accept: "text/event-stream" } });
       if (!res.ok || !res.body) {
-        port.postMessage({ type: "error", reason: "http_" + res.status });
+        safePost({ type: "error", reason: "http_" + res.status });
         return;
       }
       const reader = res.body.getReader();
@@ -91,12 +100,12 @@ chrome.runtime.onConnect.addListener((port) => {
         buffer += decoder.decode(value, { stream: true });
         const parsed = parseSseFrames(buffer);
         buffer = parsed.rest;
-        for (const ev of parsed.events) port.postMessage({ type: "event", event: ev.event, data: ev.data });
+        for (const ev of parsed.events) safePost({ type: "event", event: ev.event, data: ev.data });
       }
-      port.postMessage({ type: "error", reason: "closed" });
+      safePost({ type: "error", reason: "closed" });
     } catch (e) {
       if (!ctrl.signal.aborted) {
-        try { port.postMessage({ type: "error", reason: String(e).slice(0, 120) }); } catch (_) {}
+        safePost({ type: "error", reason: String(e).slice(0, 120) });
       }
     }
   });

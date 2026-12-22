@@ -73,10 +73,6 @@ class OTPRequestHandler(BaseHTTPRequestHandler):
         self.wfile.write(json.dumps(SCHEMAS, indent=2).encode("utf-8"))
 
     def handle_health(self):
-        self.send_response(200)
-        self._set_cors_headers()
-        self.send_header("Content-Type", "application/json")
-        self.end_headers()
         metrics = telemetry.get_metrics()
         apple_mail_avail = False
         if self.client and hasattr(self.client, "_find_apple_mail_sqlite_db"):
@@ -103,7 +99,12 @@ class OTPRequestHandler(BaseHTTPRequestHandler):
             "port": self.server.server_port,
             "metrics": metrics
         }
-        self.wfile.write(json.dumps(data).encode("utf-8"))
+        payload = json.dumps(data).encode("utf-8")
+        self.send_response(200)
+        self._set_cors_headers()
+        self.send_header("Content-Type", "application/json")
+        self.end_headers()
+        self.wfile.write(payload)
 
     def handle_accounts(self):
         t0 = time.perf_counter()
@@ -479,6 +480,11 @@ def start_kuma_heartbeat(url: str, interval: int = 60):
     t = threading.Thread(target=_worker, daemon=True, name="KumaHeartbeatWorker")
     t.start()
 
+class SparkOTPHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 64
+
 def create_server(host: str = "127.0.0.1", port: int = 9428, client: Optional[SparkClient] = None) -> ThreadingHTTPServer:
     if client is None:
         client = SparkClient()
@@ -497,6 +503,5 @@ def create_server(host: str = "127.0.0.1", port: int = 9428, client: Optional[Sp
         pass
     BoundHandler.client = client
 
-    server = ThreadingHTTPServer((host, port), BoundHandler)
-    server.daemon_threads = True
+    server = SparkOTPHTTPServer((host, port), BoundHandler)
     return server

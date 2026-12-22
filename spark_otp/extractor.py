@@ -6,7 +6,8 @@ import re
 import html
 import unicodedata
 from datetime import datetime, timedelta
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Tuple
+from urllib.parse import urlparse, parse_qs
 from .models import OTPResult, RuleDefinition
 from .config import DEFAULT_RULES
 
@@ -19,6 +20,50 @@ COMMON_SUBDOMAINS = {
     "www", "app", "auth", "login", "dash", "dashboard", "portal",
     "console", "admin", "api", "mail", "account", "accounts", "sso", "id"
 }
+
+HOSTED_IDP_DOMAINS = (
+    "auth0.com",
+    "clerk.accounts.dev",
+    "clerk.dev",
+    "amazoncognito.com",
+    "okta.com",
+    "oktapreview.com",
+    "okta-emea.com",
+    "authkit.app",
+    "kinde.com",
+    "supabase.co",
+    "firebaseapp.com",
+    "b2clogin.com",
+    "onelogin.com",
+    "frontegg.com",
+    "descope.com",
+    "stytch.com",
+    "propelauth.com",
+    "logto.app",
+)
+
+# Hosted IdP provider names that must not act as generic cross-tenant brands when
+# matching unrelated emails (keep clerk/supabase out since they are also first-party products).
+HOSTED_IDP_BRAND_STOPWORDS = {
+    "auth0", "okta", "oktapreview", "amazoncognito", "b2clogin",
+    "authkit", "kinde", "frontegg", "descope", "stytch", "propelauth",
+    "logto", "onelogin",
+}
+
+HOSTED_IDP_REGION_LABELS = {"us", "eu", "au", "jp", "uk", "ca", "ap"}
+
+OAUTH_REDIRECT_PARAM_KEYS = (
+    "redirect_uri",
+    "redirect_url",
+    "callback",
+    "callback_url",
+    "returnTo",
+    "return_to",
+    "post_login_redirect_uri",
+    "continue",
+    "next",
+    "client_url",
+)
 
 SECOND_LEVEL_TLDS = {
     # Commercial & Corporate
@@ -497,8 +542,74 @@ def clean_domain(domain: str) -> str:
     """Strip protocol, port, path, and leading www."""
     d = domain.lower().strip()
     d = re.sub(r"^https?://", "", d)
-    d = d.split("/")[0].split(":")[0]
+    d = d.split("/")[0].split("?")[0].split("#")[0].split(":")[0]
     return re.sub(r"^www\.", "", d)
+
+def is_hosted_idp_domain(domain: Optional[str]) -> bool:
+    """Return True when domain is hosted on a multi-tenant OAuth/IdP provider."""
+    if not domain:
+        return False
+    d = clean_domain(domain)
+    return any(d == sfx or d.endswith("." + sfx) for sfx in HOSTED_IDP_DOMAINS)
+
+def _extract_public_redirect_host(raw_url: str) -> Optional[str]:
+    if not raw_url or not raw_url.strip().lower().startswith(("http://", "https://")):
+        return None
+    try:
+        parsed = urlparse(raw_url.strip())
+        h = (parsed.hostname or "").lower().removeprefix("www.")
+    except Exception:
+        return None
+    if not h or "." not in h:
+        return None
+    if h in ("localhost", "127.0.0.1") or re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", h) or ":" in h:
+        return None
+    if is_hosted_idp_domain(h):
+        return None
+    return h
+
+def resolve_target_domain(target: Optional[str]) -> Tuple[Optional[str], Optional[str]]:
+    """
+    Resolve a bare domain or full hosted-IdP OAuth login URL to `(resolved_domain, inferred_brand_hint)`.
+    When `target` is a full URL on a hosted IdP (e.g. `https://tenant.us.auth0.com/login?...&redirect_uri=https%3A%2F%2Fapp.example.org%2F...`),
+    returns `("app.example.org", "tenant")`.
+    """
+    if not target or not str(target).strip():
+        return None, None
+    raw = str(target).strip()
+    cleaned = clean_domain(raw)
+    if ("://" in raw or "?" in raw) and is_hosted_idp_domain(cleaned):
+        try:
+            parse_input = raw if "://" in raw else f"https://{raw}"
+            parsed = urlparse(parse_input)
+            query_sources = [parsed.query]
+            if "?" in (parsed.fragment or ""):
+                query_sources.append(parsed.fragment.split("?", 1)[1])
+            for qs in query_sources:
+                if not qs:
+                    continue
+                params = parse_qs(qs)
+                for key in OAUTH_REDIRECT_PARAM_KEYS:
+                    for val in params.get(key, []):
+                        redirect_host = _extract_public_redirect_host(val)
+                        if redirect_host:
+                            matched_sfx = next(
+                                (sfx for sfx in HOSTED_IDP_DOMAINS if cleaned == sfx or cleaned.endswith("." + sfx)),
+                                "",
+                            )
+                            prefix = cleaned[: len(cleaned) - len(matched_sfx)].rstrip(".") if matched_sfx else ""
+                            tenant_tokens = [
+                                lbl for lbl in prefix.split(".")
+                                if lbl
+                                and len(lbl) >= 3
+                                and lbl not in HOSTED_IDP_REGION_LABELS
+                                and lbl not in COMMON_SUBDOMAINS
+                                and lbl not in COMMON_SERVICE_SUBDOMAINS
+                            ]
+                            return redirect_host, (tenant_tokens[0] if tenant_tokens else None)
+        except Exception:
+            pass
+    return cleaned, None
 
 def sanitize_account_email(account: Optional[str]) -> Optional[str]:
     """
@@ -1000,9 +1111,10 @@ def get_domain_tokens(domain: str) -> List[str]:
     if not d:
         return []
     brand = get_domain_brand(d)
+    is_idp = is_hosted_idp_domain(d)
     parts = d.split(".")
     tokens: List[str] = []
-    if brand:
+    if brand and not (is_idp and brand in HOSTED_IDP_BRAND_STOPWORDS):
         for v in _expand_phonetic_brand_variants(brand):
             if v not in tokens:
                 tokens.append(v)
@@ -1022,6 +1134,7 @@ def get_domain_tokens(domain: str) -> List[str]:
             and sub_clean not in COMMON_SERVICE_SUBDOMAINS
             and sub_clean not in COMMON_SUBDOMAINS
             and sub_clean not in COMMON_TLDS
+            and not (is_idp and sub_clean in HOSTED_IDP_REGION_LABELS)
         ):
             for v in _expand_phonetic_brand_variants(sub_clean):
                 if v not in tokens:
@@ -1138,8 +1251,9 @@ def domain_matches(
             ):
                 return True
 
-    # 3. Direct visiting domain substring match
-    corpus = (subject + "\n" + sender + "\n" + thread_text).lower()
+    # 3. Direct visiting domain substring match (strip <style>/<script> so CSS CDN URLs like cdn.auth0.com never pollute matches)
+    sanitized_thread_text = re.sub(r"(?is)<(style|script)\b[^>]*>.*?</\1>", " ", thread_text or "")
+    corpus = (subject + "\n" + sender + "\n" + sanitized_thread_text).lower()
     if df_clean in corpus:
         return True
 
@@ -1177,13 +1291,15 @@ def domain_matches(
         brand_clean = re.sub(r"[^a-z0-9]", "", brand)
         sender_clean = re.sub(r"[^a-z0-9]", "", sender.lower())
         subject_clean = re.sub(r"[^a-z0-9]", "", subject.lower())
-        text_clean = re.sub(r"[^a-z0-9]", "", thread_text.lower())
+        text_clean = re.sub(r"[^a-z0-9]", "", sanitized_thread_text.lower())
 
-        if f"@{brand}." in sender.lower() or f"<{brand}@" in sender.lower() or brand in sender.lower() or brand in subject.lower() or root_domain in sender.lower():
-            return True
+        is_generic_idp_brand = is_hosted_idp_domain(df_clean) and brand_clean in HOSTED_IDP_BRAND_STOPWORDS
+        if not is_generic_idp_brand:
+            if f"@{brand}." in sender.lower() or f"<{brand}@" in sender.lower() or brand in sender.lower() or brand in subject.lower() or root_domain in sender.lower():
+                return True
 
-        if brand_clean in sender_clean or brand_clean in subject_clean or brand_clean in text_clean:
-            return True
+            if brand_clean in sender_clean or brand_clean in subject_clean or brand_clean in text_clean:
+                return True
 
         if (re.match(r"^(bwh\d*|bawagon)$", brand) or brand in ("bawagon", "bandwagon")) and any(alias in sender_clean or alias in subject_clean or alias in text_clean for alias in ("bandwagon", "bawagon", "64clouds", "kiwivm")):
             return True

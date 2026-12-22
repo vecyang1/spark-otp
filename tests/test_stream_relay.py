@@ -109,3 +109,42 @@ console.log(JSON.stringify({ got, portName: port.name, firstUrl: port.sent[0], c
     assert out["portName"] == "spark-otp-stream"
     assert out["firstUrl"] == {"url": "http://127.0.0.1:9428/api/stream?d=y"}
     assert out["closed"] is True
+
+
+def test_bfcache_port_cleanup_reads_lasterror_and_listens_pagehide():
+    assert 'window.addEventListener("pagehide"' in CONTENT
+    assert 'window.addEventListener("pageshow"' in CONTENT
+    assert "chrome.runtime.lastError" in BACKGROUND
+    assert "chrome.runtime.lastError" in CONTENT[CONTENT.index("function openDaemonStream(") : CONTENT.index("function stopListening(")]
+
+    js = r"""
+const vm = require("vm");
+const src = __BG__;
+let onConnect;
+let lastErrorReads = 0;
+const sandbox = {
+  console, URL, TextDecoder, AbortController, setTimeout,
+  chrome: {
+    runtime: {
+      get lastError() { lastErrorReads++; return { message: "The page keeping the extension port is moved into back/forward cache" }; },
+      onMessage: { addListener() {} },
+      onConnect: { addListener(fn) { onConnect = fn; } },
+    },
+  },
+  fetch: async () => { throw new Error("should not fetch after disconnect"); },
+};
+vm.createContext(sandbox);
+vm.runInContext(src, sandbox);
+let onDis;
+const port = {
+  name: "spark-otp-stream",
+  onMessage: { addListener() {} },
+  onDisconnect: { addListener(fn) { onDis = fn; } },
+  postMessage() { throw new Error("Attempting to use a disconnected port object"); },
+};
+onConnect(port);
+onDis();
+console.log(JSON.stringify({ lastErrorReads }));
+""".replace("__BG__", json.dumps(BACKGROUND))
+    out = _node(js)
+    assert out["lastErrorReads"] >= 1, out

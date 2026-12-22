@@ -2,6 +2,7 @@
 Spark CLI Client Wrapper.
 """
 import os
+import sys
 import time
 import sqlite3
 import subprocess
@@ -21,6 +22,8 @@ from .extractor import (
     extract_brand_hint_tokens,
     get_root_domain,
     clean_domain,
+    is_hosted_idp_domain,
+    resolve_target_domain,
     sanitize_account_email,
     recipient_matches_account,
     COMMON_SERVICE_SUBDOMAINS,
@@ -111,6 +114,39 @@ class SparkClient:
             if found:
                 self.spark_bin = found
 
+    @staticmethod
+    def _has_silent_full_disk_access() -> bool:
+        """Check macOS Full Disk Access via TCC.db without triggering any TCC prompt."""
+        if sys.platform != "darwin":
+            return True
+        if os.environ.get("SPARK_OTP_SKIP_TCC_GUARD", "").lower() in ("1", "true", "yes"):
+            return True
+        for candidate in (
+            Path("/Library/Application Support/com.apple.TCC/TCC.db"),
+            Path.home() / "Library/Application Support/com.apple.TCC/TCC.db",
+        ):
+            try:
+                with candidate.open("rb") as fh:
+                    fh.read(1)
+                return True
+            except PermissionError:
+                return False
+            except OSError:
+                continue
+        return False
+
+    @staticmethod
+    def _is_macos_tcc_protected_path(path: Path) -> bool:
+        """Return True when path resides in macOS TCC-gated Mail/Containers directories."""
+        if sys.platform != "darwin":
+            return False
+        norm = os.path.normpath(os.path.expanduser(str(path)))
+        return (
+            "/Library/Mail" in norm
+            or "/Library/Containers/" in norm
+            or "/Library/Group Containers/" in norm
+        )
+
     def _find_apple_mail_sqlite_db(self) -> Optional[Path]:
         """Locate macOS Mail.app Envelope Index SQLite database."""
         target = self.apple_mail_path if self.apple_mail_path is not None else getattr(config, "apple_mail_sqlite_path", "auto")
@@ -118,6 +154,8 @@ class SparkClient:
             return None
         if target and target != "auto":
             p = Path(os.path.expanduser(target))
+            if self._is_macos_tcc_protected_path(p) and not self._has_silent_full_disk_access():
+                return None
             if p.is_file() and os.access(p, os.R_OK):
                 return p
             return None
@@ -126,6 +164,9 @@ class SparkClient:
             return None
 
         base_dir = Path(os.path.expanduser("~/Library/Mail"))
+        if self._is_macos_tcc_protected_path(base_dir) and not self._has_silent_full_disk_access():
+            return None
+
         for v in ["V12", "V11", "V10", "V9"]:
             candidate = base_dir / v / "MailData" / "Envelope Index"
             if candidate.is_file() and os.access(candidate, os.R_OK):
@@ -499,6 +540,8 @@ class SparkClient:
             Path(os.path.expanduser("~/Library/Application Support/Spark Mail Helper/core-data/messages.sqlite")),
         ]
         for p in candidates:
+            if self._is_macos_tcc_protected_path(p) and not self._has_silent_full_disk_access():
+                continue
             if p.is_file() and os.access(p, os.R_OK):
                 return p
         return None
@@ -526,6 +569,8 @@ class SparkClient:
             Path(os.path.expanduser("~/Library/Application Support/Spark Mail Helper/core-data/cache.sqlite")),
         ]
         for p in candidates:
+            if self._is_macos_tcc_protected_path(p) and not self._has_silent_full_disk_access():
+                continue
             if p.is_file() and os.access(p, os.R_OK):
                 return p
         return None
@@ -1179,6 +1224,11 @@ class SparkClient:
         current_time = now or kwargs.get("current_time") or datetime.now()
         hint = brand_hint or kwargs.get("hint")
         account = sanitize_account_email(account)
+        if domain and ("://" in domain or "?" in domain):
+            resolved_domain, inferred_hint = resolve_target_domain(domain)
+            domain = resolved_domain
+            if inferred_hint and inferred_hint.lower() not in (hint or "").lower():
+                hint = f"{hint} | {inferred_hint}".strip(" |") if hint else inferred_hint
 
         matching_rule = None
         if domain:
@@ -1421,7 +1471,12 @@ process.stdout.write(JSON.stringify(res));
         current_time = now or datetime.now()
         account = sanitize_account_email(account)
         clean_target = (target or "").strip()
-        domain = clean_domain(clean_target) if clean_target else None
+        if clean_target:
+            domain, inferred_hint = resolve_target_domain(clean_target)
+            if inferred_hint and inferred_hint.lower() not in (brand_hint or "").lower():
+                brand_hint = f"{brand_hint} | {inferred_hint}".strip(" |") if brand_hint else inferred_hint
+        else:
+            domain = None
         dom_diag = self.diagnose_dom_sample(dom_sample) if dom_sample is not None else None
         if dom_diag is not None and not clean_target and not account:
             return {
@@ -1579,17 +1634,23 @@ process.stdout.write(JSON.stringify(res));
                                     )
                                     if otp_cand_cb and otp_cand_cb.callback_url:
                                         otp_cand = otp_cand_cb
-                        elif not otp_cand and (matched_rule or domain_match):
+                        elif not otp_cand:
                             has_local_intent = bool(
                                 matched_rule
                                 or OTP_INTENT_PATTERN.search(subj)
                                 or OTP_INTENT_PATTERN.search(short_b)
                             )
-                            has_alert_or_padding = bool(
-                                SECURITY_LOGIN_ALERT_SUBJECT_RE.search(subj)
-                                or has_preheader_padding(short_b)
+                            has_preheader = has_preheader_padding(short_b)
+                            has_alert = bool(SECURITY_LOGIN_ALERT_SUBJECT_RE.search(subj))
+                            # Parity with _get_otp_from_sqlite(): do not fetch full body solely for a
+                            # generic_otp subject when the target domain did not match short metadata,
+                            # unless ESP preheader padding may be hiding the body/domain.
+                            should_fetch_diag_full = (
+                                has_preheader
+                                or (not domain and (has_local_intent or has_alert))
+                                or (bool(domain) and domain_match and (has_local_intent or has_alert))
                             )
-                            if has_local_intent or has_alert_or_padding:
+                            if should_fetch_diag_full:
                                 has_cached_html = bool(self._get_html_body_from_cache_sqlite(str(pk)))
                                 is_recent_for_cli = age_secs <= 86400 or allow_expired
                                 if has_cached_html or (is_recent_for_cli and cli_full_fetches < max_cli_full_fetches):
@@ -1715,7 +1776,13 @@ process.stdout.write(JSON.stringify(res));
                 recommendation = f"Check email in account '{acc_mismatch[0]['recipient']}' or switch popup account to 'Unified Inbox'."
             elif dom_mismatch:
                 verdict = f"DOMAIN_MISMATCH: Recent verification emails did not match target domain '{domain}'."
-                recommendation = "Verify target site domain or check if provider sends from an unexpected domain."
+                if is_hosted_idp_domain(domain):
+                    recommendation = (
+                        f"'{domain}' is a hosted auth provider domain; pass the full login URL containing redirect_uri "
+                        "or the target application domain instead."
+                    )
+                else:
+                    recommendation = "Verify target site domain or check if provider sends from an unexpected domain."
             else:
                 verdict = "NO_ACTIVE_OTP: Candidates inspected but none satisfied all criteria."
                 recommendation = "Trigger a new verification code or check email inbox."

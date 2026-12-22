@@ -1763,6 +1763,51 @@ Please contact support if you did not request this change.
         self.assertFalse(recipient_matches_account("123xxxxxxh@gmail.com", "123xxxxxx@gmail.com"))
         self.assertTrue(recipient_matches_account("123xxxxxxh@gmail.com", "123xxxxxxh@gmail.com"))
 
+    def test_hosted_idp_resolve_target_domain_and_style_css_isolation(self):
+        from spark_otp.extractor import domain_matches, resolve_target_domain
+
+        auth0_url = (
+            "https://tenant.us.auth0.com/login?state=abc"
+            "&redirect_uri=https%3A%2F%2Fapp.example.org%2Fauth%2Fsigned-in%2F"
+        )
+        self.assertEqual(resolve_target_domain(auth0_url), ("app.example.org", "tenant"))
+        self.assertEqual(resolve_target_domain("app.example.org"), ("app.example.org", None))
+        self.assertEqual(
+            resolve_target_domain("https://tenant.us.auth0.com/login?redirect_uri=http%3A%2F%2Flocalhost%3A3000%2Fcb"),
+            ("tenant.us.auth0.com", None),
+        )
+        self.assertEqual(
+            resolve_target_domain("https://tenant.us.auth0.com/login?redirect_uri=https%3A%2F%2Fother.us.auth0.com%2Fcb"),
+            ("tenant.us.auth0.com", None),
+        )
+
+        # Auth0 CDN font URL inside <style> must NEVER cross-match an unrelated tenant
+        html_with_auth0_font = (
+            "<style>@font-face{font-family:ProximaNova;src:url(https://cdn.auth0.com/fonts/x.eot)}</style>"
+            "<p>Your login code is: <b>303063</b></p>"
+        )
+        self.assertFalse(
+            domain_matches(
+                "tenant-a.us.auth0.com",
+                None,
+                None,
+                "ExampleApp <hello@example.org>",
+                "Your ExampleApp Login Code",
+                html_with_auth0_font,
+            )
+        )
+        # Positive: explicit target app domain matches cleanly
+        self.assertTrue(
+            domain_matches(
+                "app.example.org",
+                None,
+                None,
+                "ExampleApp <hello@example.org>",
+                "Your ExampleApp Login Code",
+                html_with_auth0_font,
+            )
+        )
+
 if __name__ == "__main__":
     unittest.main()
 
