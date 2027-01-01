@@ -227,6 +227,12 @@ The local daemon exposes a high-performance REST and SSE API on port `9428`:
 
 ---
 
+### Temporary login codes
+
+For Mobbin, start the email login in the same tab and keep the address visible or available from the email step. The bridge requires an exact account and a positive request timestamp on both OTP endpoints. It never returns an expired result for this rule. The extension respects the existing auto-submit setting.
+
+After updating the daemon and reloading the extension, compare the extension version with `info.version` from `/api/openapi.json`. See the [verification map](docs/verification-map.md#temporary-login-code-regression) for the offline check and rollback.
+
 ## Testing & Verification
 
 Spark OTP includes a rigorous two-sided test suite covering positive paths, edge cases, adversarial challenges, and multi-threaded concurrency:

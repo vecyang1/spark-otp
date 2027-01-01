@@ -4,13 +4,14 @@ Serves as the Single Source of Truth (SSOT) for API contracts and generates
 OpenAPI 3.0.3 and JSON Schema specifications.
 """
 from typing import Dict, Any
+from . import __version__
 
 OPENAPI_SPEC: Dict[str, Any] = {
     "openapi": "3.0.3",
     "info": {
         "title": "Spark OTP Bridge API",
         "description": "Local zero-LLM high-speed OTP extraction bridge for Spark Desktop",
-        "version": "1.7.1"
+        "version": __version__
     },
     "servers": [
         {"url": "http://127.0.0.1:9428", "description": "Localhost Daemon"}

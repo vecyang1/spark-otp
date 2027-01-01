@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Spark OTP Autofill
 // @namespace    https://github.com/vecyang1/spark-otp
-// @version      1.7.5
+// @version      1.7.6
 // @description  Automatically extracts and autofills verification codes from Spark Desktop via local daemon across all websites
 // @author       V
 // @match        http://*/*
@@ -1169,6 +1169,8 @@
       try {
         const form = evt && evt.target;
         if (!form) return;
+        // Confirming a code is not a new request, even when the page still shows the address.
+        if (form.contains && findOtpInputs().some(input => form.contains(input))) return;
         const emailInput = form.querySelector ? form.querySelector('input[type="email"], input[name*="email" i], input[autocomplete="email"]') : null;
         const d = resolveDomain();
         if (emailInput && emailInput.value) {
@@ -1428,6 +1430,7 @@
     }
     const style = typeof window !== "undefined" && window.getComputedStyle ? window.getComputedStyle(el) : { display: "block", visibility: "visible", opacity: "1" };
     if (style.display === "none" || style.visibility === "hidden") return false;
+    if (el.getClientRects && !el.getClientRects().length) return false;
     // Exception for shadcn/input-otp overlay input
     if (typeof el.getAttribute === "function" && el.getAttribute("data-input-otp") === "true") return true;
     const auto = typeof el.getAttribute === "function" ? (el.getAttribute("autocomplete") || "") : (el.autocomplete || "");
@@ -1436,13 +1439,13 @@
     }
     if (typeof el.getBoundingClientRect === "function") {
       const rect = el.getBoundingClientRect();
-      if (rect && rect.width === 0 && rect.height === 0 && auto !== "one-time-code") {
+      if (rect && rect.width === 0 && rect.height === 0) {
         return false;
       }
     }
     // OTP inputs are never placed inside navigation bars, sidebars, headers, footers, or cookie consent banners
     if (el.closest) {
-      if (el.closest('nav, aside, header, footer, [role="navigation"], [role="tablist"], [aria-hidden="true"], [id*="cookie" i], [class*="cookie" i], [id*="consent" i], [class*="consent" i]')) {
+      if (el.closest('nav, aside, header, footer, [hidden], [inert], [role="navigation"], [role="tablist"], [aria-hidden="true"], [id*="cookie" i], [class*="cookie" i], [id*="consent" i], [class*="consent" i]')) {
         return false;
       }
     }
@@ -2109,7 +2112,9 @@
       .filter(isInteractiveElement)
       .filter(el => !isDisqualifiedInput(el));
     if (standard.length === 1) return standard;
-    if (standard.length > 1) return sortInputsByVisualOrder(standard);
+    if (standard.length > 1) {
+      return standard.length >= 4 && standard.length <= 8 ? sortInputsByVisualOrder(standard) : [];
+    }
 
     // 2. React / modern OTP library wrappers (shadcn/ui input-otp, react-otp-input)
     const reactOtp = document.querySelector('input[data-input-otp="true"]');
@@ -3049,7 +3054,6 @@
     const domain = detectTargetDomain();
     const recMs = Number(receivedAtMs) || 0;
     if (isCodeRejected(cleanCode, messageId, recMs, domain)) {
-      console.warn("[Spark OTP] Skipping rejected/failed code:", cleanCode);
       return false;
     }
 
@@ -3057,12 +3061,13 @@
     const alreadySubmitted = ((state.submissionCounts && (state.submissionCounts[cleanCode] || state.submissionCounts[upperCode])) || 0) >= 1;
     const shouldActuallySubmit = submit && !alreadySubmitted;
 
+    const inputs = findOtpInputs();
+    if (!inputs || inputs.length === 0) return false;
+    if (inputs.length > 1 && inputs.length !== cleanCode.length) return false;
+    if (inputs.length === 1 && inputs[0].maxLength > 0 && inputs[0].maxLength < cleanCode.length) return false;
     if (shouldActuallySubmit) {
       recordCodeSubmitted(cleanCode, messageId, domain);
     }
-
-    const inputs = findOtpInputs();
-    if (!inputs || inputs.length === 0) return false;
 
     // Case 1: contenteditable OTP component
     if (inputs.length === 1 && inputs[0].isContentEditable) {
@@ -3643,6 +3648,10 @@
     }
 
     function onOtpSuccess(code, timeRemaining, messageId, receivedMs = 0) {
+      if (!fillAndSubmit(code, true, messageId, receivedMs)) {
+        startPollingFallback();
+        return;
+      }
       activeCode = code;
       if (timer) clearInterval(timer);
       if (poll) clearInterval(poll);
@@ -3650,7 +3659,6 @@
         eventSource.close();
         eventSource = null;
       }
-      fillAndSubmit(activeCode, true, messageId, receivedMs);
 
       const remText = timeRemaining ? t("remainingMin", { n: Math.max(1, Math.round(timeRemaining / 60)) }) : '';
       container.innerHTML = `

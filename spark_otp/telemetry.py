@@ -14,6 +14,9 @@ from datetime import datetime
 from typing import Optional, Dict, Any, List
 from pathlib import Path
 
+from .config import config
+from .extractor import strict_subject_rule
+
 def mask_secret_code(code: Optional[str]) -> Optional[str]:
     """Mask sensitive OTP code for privacy in logs and telemetry (e.g. '871330' -> '87***0')."""
     if not code:
@@ -107,6 +110,10 @@ class TelemetryManager:
         error: Optional[str] = None,
     ) -> TelemetryEvent:
         """Record an execution event with timing, status, and masked secret."""
+        strict = strict_subject_rule(domain, config.rules)
+        if strict:
+            domain = strict.associated_domains[0]
+            account = code = error = None
         event = TelemetryEvent(
             timestamp=datetime.now().isoformat(),
             endpoint=endpoint,

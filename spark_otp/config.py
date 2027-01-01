@@ -8,6 +8,14 @@ from .models import RuleDefinition
 
 DEFAULT_RULES = [
     RuleDefinition(
+        name="mobbin_login",
+        sender_pattern=r"(?i)^(?:[^<>,@\r\n]*<[a-z0-9._%+-]+@mobbin\.com>|[a-z0-9._%+-]+@mobbin\.com)$",
+        subject_pattern=r"(?i)^Your temporary Mobbin login code is [0-9]{10}$",
+        code_regex=r"([0-9]+)$",
+        associated_domains=["mobbin.com"],
+        strict_subject_only=True,
+    ),
+    RuleDefinition(
         name="cloudflare_access",
         sender_pattern=r"(?i)(?:cloudflare|noreply@notify\.cloudflare\.com)",
         subject_pattern=r"(?i)Cloudflare Access login code for ([\w\.-]+)",

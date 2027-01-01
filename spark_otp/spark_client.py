@@ -1,6 +1,7 @@
 """
 Spark CLI Client Wrapper.
 """
+import math
 import os
 import sys
 import time
@@ -17,6 +18,7 @@ from .models import EmailSummary, OTPResult
 from .config import config, DEFAULT_RULES
 from .extractor import (
     extract_otp_from_thread,
+    strict_subject_rule,
     get_domain_brand,
     get_domain_tokens,
     extract_brand_hint_tokens,
@@ -363,6 +365,8 @@ class SparkClient:
                         first_expired_otp = res_exp
 
             # Only check full .emlx body if the subject, body, or rule relates to the domain or OTP intent
+            if strict_subject_rule(domain, config.rules, subject):
+                continue
             intent_match = bool(OTP_INTENT_PATTERN.search(subject) or OTP_INTENT_PATTERN.search(body))
             matching_rules = [
                 r for r in config.rules
@@ -788,6 +792,8 @@ class SparkClient:
                         first_expired_otp = res_exp
 
             # If short_body was truncated or did not yield code, check if full thread should be fetched
+            if strict_subject_rule(domain, config.rules, subject):
+                continue
             has_otp_intent = bool(OTP_INTENT_PATTERN.search(subject) or OTP_INTENT_PATTERN.search(short_body))
             matching_rules = [
                 r for r in config.rules
@@ -1230,6 +1236,13 @@ class SparkClient:
             if inferred_hint and inferred_hint.lower() not in (hint or "").lower():
                 hint = f"{hint} | {inferred_hint}".strip(" |") if hint else inferred_hint
 
+        if strict_subject_rule(domain, config.rules):
+            if (not account or "@" not in account or "*" in account
+                    or since_time is None or not math.isfinite(since_time) or since_time <= 0):
+                return None
+            strict_account = True
+            allow_expired = fallback_expired = False
+
         matching_rule = None
         if domain:
             df_clean = clean_domain(domain)
@@ -1477,6 +1490,10 @@ process.stdout.write(JSON.stringify(res));
                 brand_hint = f"{brand_hint} | {inferred_hint}".strip(" |") if brand_hint else inferred_hint
         else:
             domain = None
+        strict_site = strict_subject_rule(domain, config.rules)
+        if strict_site:
+            strict_account = True
+            allow_expired = False
         dom_diag = self.diagnose_dom_sample(dom_sample) if dom_sample is not None else None
         if dom_diag is not None and not clean_target and not account:
             return {
@@ -1559,6 +1576,9 @@ process.stdout.write(JSON.stringify(res));
                         msg_to = msg_to or ""
                         subj = subj or ""
                         short_b = short_b or ""
+                        if strict_site and (not account or "*" in account
+                                            or not recipient_matches_account(msg_to, account)):
+                            continue
                         rec_dt = datetime.fromtimestamp(rec_date) if rec_date else current_time
                         age_secs = int((current_time - rec_dt).total_seconds())
 
@@ -1592,7 +1612,11 @@ process.stdout.write(JSON.stringify(res));
 
                         domain_match = True
                         domain_match_reason = "No target domain requested"
-                        if domain:
+                        strict = strict_subject_rule(domain, config.rules, subj)
+                        if strict:
+                            domain_match = strict_site is strict and matched_rule == strict.name
+                            domain_match_reason = f"Exact site and sender match: {domain_match}"
+                        elif domain:
                             if matched_rule:
                                 r_obj = next((r for r in config.rules if r.name == matched_rule), None)
                                 assoc = r_obj.associated_domains if r_obj else None
@@ -1650,7 +1674,7 @@ process.stdout.write(JSON.stringify(res));
                                 or (not domain and (has_local_intent or has_alert))
                                 or (bool(domain) and domain_match and (has_local_intent or has_alert))
                             )
-                            if should_fetch_diag_full:
+                            if should_fetch_diag_full and not strict:
                                 has_cached_html = bool(self._get_html_body_from_cache_sqlite(str(pk)))
                                 is_recent_for_cli = age_secs <= 86400 or allow_expired
                                 if has_cached_html or (is_recent_for_cli and cli_full_fetches < max_cli_full_fetches):

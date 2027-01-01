@@ -1133,6 +1133,8 @@
       try {
         const form = evt && evt.target;
         if (!form) return;
+        // Confirming a code is not a new request, even when the page still shows the address.
+        if (form.contains && findOtpInputs().some(input => form.contains(input))) return;
         const emailInput = form.querySelector ? form.querySelector('input[type="email"], input[name*="email" i], input[autocomplete="email"]') : null;
         const d = resolveDomain();
         if (emailInput && emailInput.value) {
@@ -1392,6 +1394,7 @@
     }
     const style = typeof window !== "undefined" && window.getComputedStyle ? window.getComputedStyle(el) : { display: "block", visibility: "visible", opacity: "1" };
     if (style.display === "none" || style.visibility === "hidden") return false;
+    if (el.getClientRects && !el.getClientRects().length) return false;
     // Exception for shadcn/input-otp overlay input
     if (typeof el.getAttribute === "function" && el.getAttribute("data-input-otp") === "true") return true;
     const auto = typeof el.getAttribute === "function" ? (el.getAttribute("autocomplete") || "") : (el.autocomplete || "");
@@ -1400,13 +1403,13 @@
     }
     if (typeof el.getBoundingClientRect === "function") {
       const rect = el.getBoundingClientRect();
-      if (rect && rect.width === 0 && rect.height === 0 && auto !== "one-time-code") {
+      if (rect && rect.width === 0 && rect.height === 0) {
         return false;
       }
     }
     // OTP inputs are never placed inside navigation bars, sidebars, headers, footers, or cookie consent banners
     if (el.closest) {
-      if (el.closest('nav, aside, header, footer, [role="navigation"], [role="tablist"], [aria-hidden="true"], [id*="cookie" i], [class*="cookie" i], [id*="consent" i], [class*="consent" i]')) {
+      if (el.closest('nav, aside, header, footer, [hidden], [inert], [role="navigation"], [role="tablist"], [aria-hidden="true"], [id*="cookie" i], [class*="cookie" i], [id*="consent" i], [class*="consent" i]')) {
         return false;
       }
     }
@@ -2073,7 +2076,9 @@
       .filter(isInteractiveElement)
       .filter(el => !isDisqualifiedInput(el));
     if (standard.length === 1) return standard;
-    if (standard.length > 1) return sortInputsByVisualOrder(standard);
+    if (standard.length > 1) {
+      return standard.length >= 4 && standard.length <= 8 ? sortInputsByVisualOrder(standard) : [];
+    }
 
     // 2. React / modern OTP library wrappers (shadcn/ui input-otp, react-otp-input)
     const reactOtp = document.querySelector('input[data-input-otp="true"]');
@@ -3013,7 +3018,6 @@
     const domain = detectTargetDomain();
     const recMs = Number(receivedAtMs) || 0;
     if (isCodeRejected(cleanCode, messageId, recMs, domain)) {
-      console.warn("[Spark OTP] Skipping rejected/failed code:", cleanCode);
       return false;
     }
 
@@ -3021,12 +3025,13 @@
     const alreadySubmitted = ((state.submissionCounts && (state.submissionCounts[cleanCode] || state.submissionCounts[upperCode])) || 0) >= 1;
     const shouldActuallySubmit = submit && !alreadySubmitted;
 
+    const inputs = findOtpInputs();
+    if (!inputs || inputs.length === 0) return false;
+    if (inputs.length > 1 && inputs.length !== cleanCode.length) return false;
+    if (inputs.length === 1 && inputs[0].maxLength > 0 && inputs[0].maxLength < cleanCode.length) return false;
     if (shouldActuallySubmit) {
       recordCodeSubmitted(cleanCode, messageId, domain);
     }
-
-    const inputs = findOtpInputs();
-    if (!inputs || inputs.length === 0) return false;
 
     // Case 1: contenteditable OTP component
     if (inputs.length === 1 && inputs[0].isContentEditable) {
@@ -3635,7 +3640,6 @@
       const refNewBtn = document.getElementById("spark-otp-btn-refresh-new");
       if (refNewBtn) {
         refNewBtn.addEventListener("click", () => {
-          activeCode = null;
           startListening();
         });
       }
@@ -3790,6 +3794,31 @@
     return { attempted: false, reason: plan.reason };
   }
 
+  function acceptCandidate(otp, domain, account, receivedMs) {
+    if (domain !== detectTargetDomain() || account !== (resolveDetectedPageEmail(domain) || selectedAccount || "")) return;
+    if (autoDirectJump && otp.callback_url) {
+      activeCode = otp.code;
+      window.location.href = otp.callback_url;
+      return;
+    }
+    // A response can race a route transition. Leave the next DOM scan free to
+    // query again instead of consuming a code while the field is unmounted.
+    if (!fillAndSubmit(otp.code, autoSubmit, otp.message_id, receivedMs)) {
+      stopListening();
+      return;
+    }
+    activeCode = otp.code;
+    recordRaceCandidate(domain, {
+      code: otp.code, message_id: otp.message_id, received_at_ms: receivedMs, verdict: "accepted"
+    });
+    renderPill("found", {
+      code: otp.code, callback_url: otp.callback_url, filled: autoSubmit,
+      time_remaining_seconds: otp.time_remaining_seconds,
+      message_id: otp.message_id, received_at_ms: receivedMs
+    });
+    stopListening();
+  }
+
   function startListening() {
     if (isListening) return;
     const domain = detectTargetDomain();
@@ -3846,35 +3875,10 @@
               });
               return;
             }
-            recordRaceCandidate(domain, {
-              code: data.code,
-              message_id: data.message_id,
-              received_at_ms: receivedMs,
-              verdict: "accepted"
-            });
-
-            if (data.code !== activeCode) {
-              activeCode = data.code;
-
-              if (autoDirectJump && data.callback_url) {
-                window.location.href = data.callback_url;
-                return;
-              }
-
-              const filled = fillAndSubmit(data.code, autoSubmit, data.message_id, receivedMs);
-              renderPill("found", {
-                code: data.code,
-                callback_url: data.callback_url,
-                filled: filled && autoSubmit,
-                time_remaining_seconds: data.time_remaining_seconds,
-                message_id: data.message_id,
-                received_at_ms: receivedMs
-              });
-              stopListening();
-            }
+            acceptCandidate(data, domain, effectiveAccount, receivedMs);
           }
         } catch (err) {
-          console.error("[Spark OTP] Error parsing event:", err);
+          console.error("[Spark OTP] Invalid stream event");
         }
       });
 
@@ -3978,29 +3982,7 @@
               });
               return;
             }
-            recordRaceCandidate(domain, {
-              code: data.otp.code,
-              message_id: data.otp.message_id,
-              received_at_ms: receivedMs,
-              verdict: "accepted"
-            });
-            if (data.otp.code !== activeCode) {
-              activeCode = data.otp.code;
-              if (autoDirectJump && data.otp.callback_url) {
-                window.location.href = data.otp.callback_url;
-                return;
-              }
-              const filled = fillAndSubmit(data.otp.code, autoSubmit, data.otp.message_id, receivedMs);
-              renderPill("found", {
-                code: data.otp.code,
-                callback_url: data.otp.callback_url,
-                filled: filled && autoSubmit,
-                time_remaining_seconds: data.otp.time_remaining_seconds,
-                message_id: data.otp.message_id,
-                received_at_ms: receivedMs
-              });
-              stopListening();
-            }
+            acceptCandidate(data.otp, domain, effectiveAccount, receivedMs);
           }
         }
       } catch (e) {
@@ -4047,27 +4029,7 @@
             }
             return;
           }
-          recordRaceCandidate(d, {
-            code: data.otp.code,
-            message_id: data.otp.message_id,
-            received_at_ms: receivedMs,
-            verdict: "accepted"
-          });
-          activeCode = data.otp.code;
-          if (autoDirectJump && data.otp.callback_url) {
-            window.location.href = data.otp.callback_url;
-            return;
-          }
-          const filled = fillAndSubmit(data.otp.code, autoSubmit, data.otp.message_id, receivedMs);
-          renderPill("found", {
-            code: data.otp.code,
-            callback_url: data.otp.callback_url,
-            filled: filled && autoSubmit,
-            time_remaining_seconds: data.otp.time_remaining_seconds,
-            message_id: data.otp.message_id,
-            received_at_ms: receivedMs
-          });
-          stopListening();
+          acceptCandidate(data.otp, d, effectiveAccount, receivedMs);
           return;
         }
       }

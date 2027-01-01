@@ -1588,6 +1588,16 @@ def extract_universal_otp(
 
     return None
 
+def strict_subject_rule(
+    domain: Optional[str], rules: List[RuleDefinition], subject: str = ""
+) -> Optional[RuleDefinition]:
+    """Reserve exact sites and their login subjects from fuzzy fallback."""
+    site = clean_domain(domain) if domain else ""
+    return next((r for r in rules if r.strict_subject_only and (
+        site in (r.associated_domains or ()) or re.fullmatch(r.subject_pattern, subject)
+    )), None)
+
+
 def extract_otp_from_thread(
     thread_text: str,
     domain_filter: Optional[str] = None,
@@ -1608,6 +1618,15 @@ def extract_otp_from_thread(
     headers = parse_thread_headers(thread_text)
     subject = headers.get("subject", "")
     sender = headers.get("from", "")
+    strict = strict_subject_rule(domain_filter, rules, subject)
+    if strict:
+        # A quoted message in the body must never supply or override the envelope.
+        envelope = parse_thread_headers(re.split(r"\r?\n\r?\n", thread_text, maxsplit=1)[0])
+        if (not domain_filter or clean_domain(domain_filter) not in (strict.associated_domains or ())
+                or headers != envelope or not re.fullmatch(strict.sender_pattern, sender)
+                or not re.fullmatch(strict.subject_pattern, subject)):
+            return None
+        rules = [strict]
     date_str = headers.get("date", "")
     msg_id = headers.get("id", "0")
 
@@ -1664,8 +1683,8 @@ def extract_otp_from_thread(
                 return None
             continue
 
-        code_match = re.search(rule.code_regex, search_text)
-        if not code_match and clean_search_text != search_text:
+        code_match = re.search(rule.code_regex, subject if strict else search_text)
+        if not strict and not code_match and clean_search_text != search_text:
             code_match = re.search(rule.code_regex, clean_search_text)
         if not code_match:
             continue
@@ -1694,6 +1713,8 @@ def extract_otp_from_thread(
 
         detected_ttl = detect_ttl(clean_search_text)
         ttl = detected_ttl if detected_ttl is not None else rule.default_ttl_seconds
+        if strict:
+            ttl = min(ttl, max_age_seconds, rule.default_ttl_seconds)
         expires_at_dt = email_dt + timedelta(seconds=ttl)
         remaining = int(ttl - age_seconds)
         is_expired = remaining <= 0
@@ -1715,6 +1736,8 @@ def extract_otp_from_thread(
         )
 
     # 2. Universal intelligent fallback matcher
+    if strict:
+        return None
     return extract_universal_otp(
         thread_text=thread_text,
         headers=headers,

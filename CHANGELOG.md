@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.7.6] - 2027-01-01
+
+### Fixed
+- Recognize ten-digit temporary Mobbin login codes, including leading zeros, only with the exact login subject, sender domain, matching site, account and request time. Keep unrelated long numbers out of the generic matcher.
+- Wait for a usable field during page transitions. Ignore hidden and ambiguous inputs, preserve the original request time on verification, and avoid filling the same code again on refresh.
+- Omit account and code fragments from strict-site telemetry. Report the running package version in the local OpenAPI document.
+
 ## [1.7.5] - 2026-12-22
 
 ### Fixed & Hardened

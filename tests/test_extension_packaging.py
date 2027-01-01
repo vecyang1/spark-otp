@@ -34,6 +34,17 @@ def find_illegal_unpacked_entries(root: Path) -> list[str]:
 
 
 class TestExtensionPackagingGate(unittest.TestCase):
+    def test_package_versions_match_live_bridge_contract(self):
+        from spark_otp import __version__
+        from spark_otp.contracts import OPENAPI_SPEC
+
+        self.assertEqual(OPENAPI_SPEC["info"]["version"], __version__)
+        for name in ("manifest.json", "extension/manifest.json", "package.json"):
+            self.assertEqual(json.loads((REPO_ROOT / name).read_text())["version"], __version__)
+        self.assertIn(f'version = "{__version__}"', (REPO_ROOT / "pyproject.toml").read_text().splitlines())
+        metadata = (REPO_ROOT / "userscript/spark-otp.user.js").read_text().split("// ==/UserScript==")[0]
+        self.assertIn(["//", "@version", __version__], [line.split() for line in metadata.splitlines()])
+
     def test_repo_root_has_no_chromium_illegal_underscore_entries(self):
         """Repo root serves manifest.json for unpacked browser loads; leading-'_' dirs like __pycache__ break reload."""
         illegal = find_illegal_unpacked_entries(REPO_ROOT)

@@ -1,0 +1,89 @@
+<!doctype html>
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src http://127.0.0.1:PORT_NUMBER; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'">
+<title>Login</title>
+<main><form><input type="email" value="reader@example.org"><button type="button">Continue</button></form></main>
+<script>
+const mode = TEST_MODE, options = TEST_OPTIONS;
+const result = { writes: 0, submits: 0, unsafe: 0, hits: 0, event: false, bound: false };
+const main = document.querySelector("main");
+const field = mode === "early" ? '<input placeholder="Enter login code">' :
+  '<input autocomplete="one-time-code" placeholder="Enter login code" maxlength="10">';
+function render() {
+  main.innerHTML = '<h1>Welcome back</h1>We sent a temporary login code to reader@example.org' +
+    '<form>' + (mode === "hidden" ? '<div hidden>' + field + '</div>' : field) +
+    (mode === "ambiguous" ? field : "") + '<button type="submit">Continue</button></form>';
+}
+const proto = HTMLInputElement.prototype;
+const value = Object.getOwnPropertyDescriptor(proto, "value");
+Object.defineProperty(proto, "value", {...value, set(next) {
+  if (this.placeholder === "Enter login code") {
+    result.writes++;
+    if (!this.isConnected || !this.getClientRects().length || mode === "ambiguous") result.unsafe++;
+  }
+  value.set.call(this, next);
+}});
+main.addEventListener("submit", e => { e.preventDefault(); result.submits++; });
+let proxy, onConnect, inGap = false;
+function deliver(fn, data) {
+  result.hits++;
+  if (mode === "gap" && !inGap) {
+    inGap = true;
+    main.replaceChildren();
+    setTimeout(render, 250);
+  }
+  fn(data);
+}
+const chrome = {
+  storage: {sync: {get: (_, cb) => cb(options)}, onChanged: {addListener() {}}},
+  runtime: {
+    onMessage: {addListener(fn) { proxy ||= fn; }},
+    onConnect: {addListener(fn) { onConnect = fn; }},
+    sendMessage(msg, cb) {
+      const q = new URL(msg.url).searchParams;
+      result.bound = q.get("strict_account") === "1" && q.get("account") === options.defaultEmail &&
+        q.get("domain") === location.hostname && q.get("allow_expired") === "0" &&
+        Number(q.get("since_time")) === Math.floor(requestedAt / 1000);
+      proxy(msg, {}, res => {
+        if (res.data?.success) deliver(cb, res);
+        else {
+          if (mode === "late" && res.ok) document.title = "waiting";
+          cb(res);
+        }
+      });
+    },
+    connect({name}) {
+      let receive, send, close;
+      onConnect({name, onMessage: {addListener(fn) { receive = fn; }},
+        onDisconnect: {addListener(fn) { close = fn; }},
+        postMessage(msg) {
+          if (msg.type === "event") { result.event = true; deliver(send, msg); }
+          else send(msg);
+        }});
+      return {onMessage: {addListener(fn) { send = fn; }}, onDisconnect: {addListener() {}},
+        postMessage(msg) { receive(msg); }, disconnect() { close(); }};
+    }
+  }
+};
+let requestedAt;
+</script>
+<script>BACKGROUND_JS</script>
+<script>CONTENT_JS</script>
+<script>
+document.addEventListener("DOMContentLoaded", () => {
+  main.querySelector("button").click();
+  requestedAt = JSON.parse(sessionStorage.getItem("spark_otp_auth_" + location.hostname)).loginRequestAt;
+  if (mode === "late") render();
+  else document.title = "requested";
+  setTimeout(() => {
+    const button = document.querySelector("#spark-otp-btn-refresh-new");
+    result.refreshed = !!button;
+    button?.click();
+    button?.click();
+  }, mode === "late" ? 3100 : 1650);
+  setTimeout(() => {
+    const input = main.querySelector("input");
+    result.correct = !!input?.getClientRects().length && input.value === "0123456789";
+    document.title = JSON.stringify(result);
+  }, mode === "late" ? 4100 : 2700);
+});
+</script>

@@ -42,3 +42,4 @@ class RuleDefinition:
     default_ttl_seconds: int = 600
     associated_domains: Optional[List[str]] = None
     filter_query: Optional[str] = None
+    strict_subject_only: bool = False

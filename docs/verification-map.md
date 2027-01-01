@@ -17,6 +17,14 @@ Scope: project-local
 - **Real-Browser Extension Smoke E2E**: `PYTHONDONTWRITEBYTECODE=1 python3 -B scripts/e2e_extension_smoke.py` (launches Chrome for Testing with `--load-extension=.`, clicks login trigger, verifies first `/api/stream` request carries `since_time == floor(loginRequestAt/1000)` and `race_guarded` pill state).
 - **Live Domain Resolution Check**: `curl -sf "http://127.0.0.1:9428/api/otp?domain=spaceship.com&allow_expired=1"` and `spark-otp get --domain <domain> --json`.
 
+### Temporary login code regression
+
+Run `python3 -B -m pytest -q tests/test_mobbin.py` for synthetic SQLite, HTTP, scope and telemetry checks. On macOS 14+ with PyObjC, run `SPARK_OTP_WEBKIT_TEST=1 python3 -B -m pytest -q tests/test_mobbin.py` to include the offscreen rendering tests.
+
+The fixture uses a nonpersistent WebKit document with local HTML and a synthetic base URL. Only the ephemeral loopback server can receive requests. It loads the release background and content scripts with Chrome storage and message channels supplied by the fixture. The tests count native input writes and form submissions, exercise SSE and one-shot responses in both arrival orders, replace the field during delivery, and check repeated refreshes and unsafe targets. Chrome installation and a live sign-in require separate verification.
+
+After an approved update, restart the installed daemon, reload the unpacked extension or update the userscript, and open a fresh login tab. Compare the browser version to `info.version` in the local OpenAPI response and check the health status. For rollback restore both components from the previous release, restart the daemon, reload the browser component, then recheck health. Older OpenAPI documents may carry a stale version.
+
 ## Evidence
 - `scripts/sync_engine.py --check` exit `0` (`100% parity`).
 - `PYTHONDONTWRITEBYTECODE=1 python3 -B -m pytest tests/ -q` exit `0` (`241 passed` as of `v1.7.4`).
