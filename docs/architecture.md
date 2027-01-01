@@ -51,7 +51,7 @@ Scope: project-local
 
 ### 2. Unidirectional Data Flow
 - **Read Path**: Spark SQLite DB -> Daemon API -> Extension/Userscript UI.
-- **Write Path**: Submission action -> Target web auth endpoint -> Error/Success response -> If rejected, extension writes to `sessionStorage` blacklist and requests `/api/otp` with `exclude_codes` and `since_time` -> Autoritative API re-evaluates -> UI renders new state. Never trust optimistic local state after failure.
+- **Write Path**: Submission action -> Target web auth endpoint -> Error/Success response -> If rejected, extension retains rejected codes in memory and rejected message IDs in `sessionStorage` and requests `/api/otp` with `exclude_codes` and `since_time` -> Autoritative API re-evaluates -> UI renders new state. Never trust optimistic local state after failure.
 
 ### 3. Derived State ("能派生的不要存")
 - Do not store redundant or duplicate states. Expiration, time remaining, masking, and domain resolution are derived on-the-fly from timestamps and raw message content.
@@ -87,9 +87,11 @@ Scope: project-local
 
 ### Strict subject rules
 
-`RuleDefinition.strict_subject_only` reserves the configured site and full login subject for exact matching. The extractor checks the normalized site, sender and subject against the rule in `spark_otp/config.py`. Only the subject supplies the code. The shortest of the message TTL, configured maximum age and rule TTL applies. The client requires an unmasked account and positive finite `since_time`, excludes other recipients and disables expired fallback. SQLite misses for these rules skip full-thread retrieval. Diagnostics apply the same site and recipient scope. Local telemetry retains endpoint, site, result, service and duration.
+`RuleDefinition.strict_subject_only` reserves the configured site and full login subject for exact matching. The extractor checks the normalized site, sender and subject against the rule in `spark_otp/config.py`. Only the subject supplies the code. The shortest of the message TTL, configured maximum age and rule TTL applies. The client requires an unmasked account and positive finite `since_time`, excludes other recipients and disables expired fallback. SQLite misses for these rules skip full-thread retrieval. Diagnostics reject malformed strict-site addresses before opening a mailbox. A failed strict lookup cannot retry with fewer filters.
 
-The extension routes both SSE and JSON hits to `acceptCandidate`. It checks the current page and account again, then uses the shared DOM engine before marking a fill successful. A missing field leaves the next DOM scan free to retry. Run `python3 -B scripts/sync_engine.py` after shared engine changes and verify with `--check`.
+Local telemetry records time, duration, result, known endpoint and configured site and service labels. Unknown domains and services are omitted or null. Legacy account, masked code and error fields stay null. Metrics omit the log path. The optional error sink receives a fixed message without request context or exceptions.
+
+The extension and userscript route SSE and JSON hits to the shared `acceptCandidate`. It checks page and account binding, requires a unique visible field or segmented row and reads the value back before reporting success. An unmounted field leaves a later render free to retry. The extension checks settings again before delayed submission. Both clients keep code values in memory and save a bounded list of completed message IDs in tab session storage, including when auto-submit is off. Run `python3 -B scripts/sync_engine.py` after shared engine changes and verify with `--check`.
 
 ## Module Map
 - `spark_otp/extractor.py`: Zero-LLM deterministic regex parsing engine with TTL validation and future timestamp rejection.

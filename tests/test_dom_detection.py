@@ -3562,6 +3562,10 @@ class TestGluedEmailAndPureAlphaOtp(unittest.TestCase):
 
             // 2. Enabled submit button clicks cleanly on fresh hex code
             useAriaDisabled = false;
+            if (ctx.fillAndSubmit("c16fae", true, "742787", Date.now()) || codeInput.value !== "62c2fe") {
+                throw new Error("must preserve an existing value");
+            }
+            codeInput.value = "";
             const filledEnabled = ctx.fillAndSubmit("c16fae", true, "742787", Date.now());
 
             // 3. Chinese invalid/expired error detected

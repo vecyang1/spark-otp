@@ -10,7 +10,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Recognize ten-digit temporary Mobbin login codes, including leading zeros, only with the exact login subject, sender domain, matching site, account and request time. Keep unrelated long numbers out of the generic matcher.
 - Wait for a usable field during page transitions. Ignore hidden and ambiguous inputs, preserve the original request time on verification, and avoid filling the same code again on refresh.
-- Omit account and code fragments from strict-site telemetry. Report the running package version in the local OpenAPI document.
+- Share the acceptance check between the extension and the userscript. Verify the write before showing success, preserve existing input and remember completed message IDs across reloads even with auto-submit disabled.
+- Reject malformed strict-site accounts before opening a mailbox. Keep URLs, account details, code fragments, file paths and exception text out of telemetry. Report the running package version in the local OpenAPI document.
 
 ## [1.7.5] - 2026-12-22
 

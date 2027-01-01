@@ -59,9 +59,10 @@ class TestTelemetry:
         assert metrics["avg_latency_ms"] > 0
         assert len(metrics["recent_events"]) == 3
 
-        # Verify masked code in events
+        # Events carry public rule labels only.
         hit_event = metrics["recent_events"][0]
-        assert hit_event["code_masked"] == "12***6"
+        assert hit_event["code_masked"] is None
+        assert hit_event["service"] == "cloudflare_access"
         assert "123456" not in str(hit_event)
 
         # Verify get_recent_logs
@@ -82,14 +83,16 @@ class TestTelemetry:
             code="654321"
         )
 
-    def test_sentry_graceful_without_sentry_sdk(self, tmp_path):
+    def test_sentry_graceful_without_sentry_sdk(self, tmp_path, monkeypatch):
+        import sys
+        monkeypatch.setitem(sys.modules, "sentry_sdk", None)
         mgr = TelemetryManager(
             log_file_path=str(tmp_path / "sentry_test.jsonl"),
             sentry_dsn="https://fake@sentry.io/12345",
             enabled=True
         )
         # If sentry_sdk is not installed, it safely handles it without crashing
-        assert isinstance(mgr.sentry_initialized, bool)
+        assert not mgr.sentry_initialized
 
     def test_pytest_isolates_production_telemetry_file(self):
         from pathlib import Path
@@ -110,3 +113,22 @@ class TestTelemetry:
         mgr._rotate_if_needed()
         lines = log_file.read_text(encoding="utf-8").splitlines()
         assert len(lines) == 5
+
+
+def test_error_sink_receives_only_a_fixed_message(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    options = {}
+    messages = []
+    sdk = SimpleNamespace(init=lambda **kw: options.update(kw),
+                          capture_message=lambda message, **kw: messages.append(message))
+    monkeypatch.setitem(sys.modules, "sentry_sdk", sdk)
+    manager = TelemetryManager(log_file_path=str(tmp_path / "events"), sentry_dsn="local-fixture")
+    private = "https://tenant.auth0.com/?redirect_uri=https%3A%2F%2Fexample.org%2Fprivate"
+    manager.record("/api/otp", 1, "error", domain=private, error=private)
+    assert messages == ["OTP lookup failed"]
+    assert options["default_integrations"] is False and options["traces_sample_rate"] == 0
+    assert options["before_send"]({"request": {"url": private}, "message": messages[0]}, {}) == {
+        "level": "error", "message": "OTP lookup failed"}
+    assert options["before_send"]({"message": private}, {}) is None

@@ -3,6 +3,9 @@
 <title>Login</title>
 <main><form><input type="email" value="reader@example.org"><button type="button">Continue</button></form></main>
 <script>
+const secondLoad = false;
+const user = IS_USER;
+window.addEventListener("error", () => document.title = "broken");
 const mode = TEST_MODE, options = TEST_OPTIONS;
 const result = { writes: 0, submits: 0, unsafe: 0, hits: 0, event: false, bound: false };
 const main = document.querySelector("main");
@@ -11,21 +14,46 @@ const field = mode === "early" ? '<input placeholder="Enter login code">' :
 function render() {
   main.innerHTML = '<h1>Welcome back</h1>We sent a temporary login code to reader@example.org' +
     '<form>' + (mode === "hidden" ? '<div hidden>' + field + '</div>' : field) +
+    (mode === "mixed" ? '<input name="otp" placeholder="Enter login code">' : "") +
+    (mode === "same" ? '<input type="email" value="reader@example.org">' : "") +
     (mode === "ambiguous" ? field : "") + '<button type="submit">Continue</button></form>';
+  const input = main.querySelector("input");
+  if (mode === "partial") input.defaultValue = "01";
+  if (mode === "full") input.defaultValue = "1111122222";
+  if (mode === "transparent" || mode === "overlay") input.style.opacity = "0";
+  if (mode === "overlay") input.dataset.inputOtp = "true";
+  // Offscreen WebKit need not dispatch native focus events. Simulate a widget that commits a draft on focus.
+  if (mode === "focus") input.focus = () => value.set.call(input, "01");
+  if (mode === "delayed") input.addEventListener("input", () =>
+    changeSettings({autoSubmit: {newValue: false}}, "sync"), {once: true});
+  if (mode === "inert") {
+    main.inert = true;
+    setTimeout(() => main.inert = false, 400);
+  }
+  if (mode === "reject") input.addEventListener("input", () => value.set.call(input, ""));
+  if (mode === "same") {
+    main.querySelector("button").addEventListener("click", e => e.preventDefault(), {once: true});
+    main.querySelector("button").click();
+  }
 }
 const proto = HTMLInputElement.prototype;
 const value = Object.getOwnPropertyDescriptor(proto, "value");
 Object.defineProperty(proto, "value", {...value, set(next) {
   if (this.placeholder === "Enter login code") {
+    if (mode === "noop") { result.writes++; return; }
+    if (this.closest("[inert]")) result.unsafe++;
     result.writes++;
     if (!this.isConnected || !this.getClientRects().length || mode === "ambiguous") result.unsafe++;
   }
   value.set.call(this, next);
 }});
 main.addEventListener("submit", e => { e.preventDefault(); result.submits++; });
-let proxy, onConnect, inGap = false;
+let proxy, onConnect, changeSettings, inGap = false;
 function deliver(fn, data) {
   result.hits++;
+  if (mode === "switch") main.querySelector("h1").nextSibling.data = "Code sent to other@example.org";
+  if (mode === "disable") changeSettings({disabledDomains: {newValue: [location.hostname]}}, "sync");
+  if (mode === "toggle") changeSettings({autoSubmit: {newValue: false}}, "sync");
   if (mode === "gap" && !inGap) {
     inGap = true;
     main.replaceChildren();
@@ -34,7 +62,7 @@ function deliver(fn, data) {
   fn(data);
 }
 const chrome = {
-  storage: {sync: {get: (_, cb) => cb(options)}, onChanged: {addListener() {}}},
+  storage: {sync: {get: (_, cb) => cb(options)}, onChanged: {addListener(fn) { changeSettings = fn; }}},
   runtime: {
     onMessage: {addListener(fn) { proxy ||= fn; }},
     onConnect: {addListener(fn) { onConnect = fn; }},
@@ -65,25 +93,45 @@ const chrome = {
   }
 };
 let requestedAt;
+if (user) {
+  const NativeSource = window.EventSource;
+  window.EventSource = class {
+    constructor(url) {
+      const u = new URL(url);
+      u.port = options.serverPort;
+      result.bound = u.searchParams.get("strict_account") === "1" &&
+        u.searchParams.get("account") === options.defaultEmail;
+      this.source = new NativeSource(u);
+    }
+    addEventListener(type, fn) { this.source.addEventListener(type, e => deliver(fn, e)); }
+    close() { this.source.close(); }
+  };
+}
 </script>
 <script>BACKGROUND_JS</script>
 <script>CONTENT_JS</script>
 <script>
 document.addEventListener("DOMContentLoaded", () => {
-  main.querySelector("button").click();
+  if (!secondLoad) main.querySelector("button").click();
   requestedAt = JSON.parse(sessionStorage.getItem("spark_otp_auth_" + location.hostname)).loginRequestAt;
-  if (mode === "late") render();
+  if (secondLoad || mode === "late") render();
   else document.title = "requested";
   setTimeout(() => {
     const button = document.querySelector("#spark-otp-btn-refresh-new");
     result.refreshed = !!button;
+    result.offersFill = !!document.querySelector("#spark-otp-btn-fill");
+    result.found = !!document.querySelector(".spark-otp-code-highlight");
     button?.click();
     button?.click();
   }, mode === "late" ? 3100 : 1650);
   setTimeout(() => {
     const input = main.querySelector("input");
+    const state = sessionStorage.getItem("spark_otp_auth_" + location.hostname);
+    result.persisted = JSON.stringify(sessionStorage).includes("0123456789");
+    result.sameRequest = JSON.parse(state).loginRequestAt === requestedAt;
+    result.submitted = !!JSON.parse(state).lastSubmittedAt;
     result.correct = !!input?.getClientRects().length && input.value === "0123456789";
     document.title = JSON.stringify(result);
-  }, mode === "late" ? 4100 : 2700);
+  }, mode === "late" ? 4100 : 2200);
 });
 </script>

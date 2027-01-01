@@ -211,7 +211,7 @@ OPENAPI_SPEC: Dict[str, Any] = {
         },
         "/api/telemetry": {
             "get": {
-                "summary": "Get privacy-masked runtime metrics and rolling stats",
+                "summary": "Get allowlisted runtime metrics and rolling stats",
                 "responses": {
                     "200": {
                         "description": "Telemetry metrics",
@@ -303,7 +303,10 @@ OPENAPI_SPEC: Dict[str, Any] = {
                 ],
                 "responses": {
                     "200": {
-                        "description": "Diagnostic and reconciliation trace result"
+                        "description": "Diagnostic result. Invalid strict-site accounts return INVALID_ACCOUNT before lookup."
+                    },
+                    "500": {
+                        "description": "Diagnosis failed. Private exception details are omitted."
                     }
                 }
             }

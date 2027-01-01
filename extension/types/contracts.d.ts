@@ -59,7 +59,6 @@ export interface TelemetryMetrics {
   otp_avg_latency_ms: number;
   kuma_configured: boolean;
   sentry_configured: boolean;
-  log_file: string;
   recent_events?: Array<{
     timestamp: string;
     endpoint: string;

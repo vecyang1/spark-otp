@@ -9,10 +9,21 @@ from pathlib import Path
 from http.server import HTTPServer, ThreadingHTTPServer, BaseHTTPRequestHandler
 from typing import Optional
 from .spark_client import SparkClient
-from .extractor import sanitize_account_email
+from .extractor import resolve_target_domain, sanitize_account_email, strict_subject_rule
 from .config import config
 from .telemetry import telemetry
 from .contracts import OPENAPI_SPEC, SCHEMAS
+
+
+def _strict_target(domain):
+    site, _ = resolve_target_domain(domain or "")
+    return strict_subject_rule(site, config.rules)
+
+
+def _request_account(domain, raw):
+    # Strict sites validate the original query before any lossy DOM normalization.
+    return raw if _strict_target(domain) else sanitize_account_email(raw)
+
 
 class OTPRequestHandler(BaseHTTPRequestHandler):
     client: SparkClient = None
@@ -156,7 +167,7 @@ class OTPRequestHandler(BaseHTTPRequestHandler):
     def handle_diagnose(self, params):
         t0 = time.perf_counter()
         domain = params.get("domain", params.get("url", params.get("target", [None])))[0]
-        account = sanitize_account_email(params.get("account", [None])[0])
+        account = _request_account(domain, params.get("account", [None])[0])
         dom_sample = params.get("dom_sample", [None])[0]
         brand_hint = params.get("hint", params.get("brand_hint", [None]))[0]
         allow_expired_param = params.get("allow_expired", [None])[0]
@@ -171,7 +182,7 @@ class OTPRequestHandler(BaseHTTPRequestHandler):
             except (ValueError, TypeError):
                 since_time = None
 
-        diag_result = {}
+        status_code = 200
         if self.client and hasattr(self.client, "diagnose"):
             try:
                 diag_kwargs = {
@@ -188,26 +199,20 @@ class OTPRequestHandler(BaseHTTPRequestHandler):
                 if since_time is not None:
                     diag_kwargs["since_time"] = since_time
                 diag_result = self.client.diagnose(**diag_kwargs)
-            except TypeError:
-                diag_result = self.client.diagnose(
-                    target=domain or "",
-                    account=account,
-                    allow_expired=allow_expired,
-                )
+            except Exception:
+                # Never retry a failed diagnostic without its request/account constraints.
+                status_code = 500
+                diag_result = {"success": False, "error": "OTP diagnosis failed"}
         else:
-            diag_result = {
-                "success": False,
-                "error": "Diagnostic engine not available on client",
-                "query": {"domain": domain, "account": account}
-            }
+            diag_result = {"success": False, "error": "Diagnostic engine not available on client"}
 
         duration_ms = (time.perf_counter() - t0) * 1000
         telemetry.record(
             endpoint="/api/diagnose",
             duration_ms=duration_ms,
-            status="hit" if diag_result.get("resolved_otp") else "miss",
+            status="error" if status_code == 500 else ("hit" if diag_result.get("resolved_otp") else "miss"),
         )
-        self.send_response(200)
+        self.send_response(status_code)
         self._set_cors_headers()
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -235,6 +240,8 @@ class OTPRequestHandler(BaseHTTPRequestHandler):
         try:
             return self.client.get_latest_otp(domain=domain, max_age_seconds=max_age, account=account, **kwargs)
         except TypeError:
+            if strict_account or _strict_target(domain):
+                raise
             try:
                 kwargs_filtered = {k: v for k, v in kwargs.items() if k not in ("fallback_expired", "brand_hint", "strict_account")}
                 return self.client.get_latest_otp(domain=domain, max_age_seconds=max_age, account=account, **kwargs_filtered)
@@ -247,7 +254,7 @@ class OTPRequestHandler(BaseHTTPRequestHandler):
     def handle_otp(self, params):
         t0 = time.perf_counter()
         domain = params.get("domain", [None])[0]
-        account = sanitize_account_email(params.get("account", [None])[0])
+        account = _request_account(domain, params.get("account", [None])[0])
         brand_hint = params.get("hint", params.get("brand_hint", [None]))[0]
         strict_account_param = params.get("strict_account", [None])[0]
         strict_account = strict_account_param.lower() in ("1", "true", "yes") if strict_account_param else False
@@ -289,15 +296,9 @@ class OTPRequestHandler(BaseHTTPRequestHandler):
                 strict_account=strict_account,
             )
             status = "hit" if otp else "miss"
-        except Exception as e:
+        except Exception:
             status = "error"
-            error_msg = str(e)
-            if telemetry.sentry_initialized:
-                try:
-                    import sentry_sdk
-                    sentry_sdk.capture_exception(e)
-                except Exception:
-                    pass
+            error_msg = "OTP lookup failed"
 
         duration_ms = (time.perf_counter() - t0) * 1000
 
@@ -306,10 +307,7 @@ class OTPRequestHandler(BaseHTTPRequestHandler):
             duration_ms=duration_ms,
             status=status,
             domain=domain,
-            account=account,
             service=otp.service if otp else None,
-            code=otp.code if otp else None,
-            error=error_msg
         )
         
         status_code = 500 if status == "error" else 200
@@ -339,7 +337,7 @@ class OTPRequestHandler(BaseHTTPRequestHandler):
         else:
             resp = {
                 "success": False,
-                "message": f"No valid OTP found for domain '{domain or 'any'}'",
+                "message": "No valid OTP found",
                 "metrics": {
                     "duration_ms": round(duration_ms, 2),
                     "timestamp": time.time()
@@ -350,7 +348,7 @@ class OTPRequestHandler(BaseHTTPRequestHandler):
     def handle_stream(self, params):
         """Server-Sent Events (SSE) stream."""
         domain = params.get("domain", [None])[0]
-        account = sanitize_account_email(params.get("account", [None])[0])
+        account = _request_account(domain, params.get("account", [None])[0])
         brand_hint = params.get("hint", params.get("brand_hint", [None]))[0]
         strict_account_param = params.get("strict_account", [None])[0]
         strict_account = strict_account_param.lower() in ("1", "true", "yes") if strict_account_param else False
@@ -405,15 +403,13 @@ class OTPRequestHandler(BaseHTTPRequestHandler):
                         brand_hint=brand_hint,
                         strict_account=strict_account,
                     )
-                except Exception as e:
+                except Exception:
                     recorded_error = True
                     telemetry.record(
                         endpoint="/api/stream",
                         duration_ms=0.0,
                         status="error",
                         domain=domain,
-                        account=account,
-                        error=str(e)
                     )
                     break
                 duration_ms = (time.perf_counter() - t0) * 1000
@@ -433,9 +429,7 @@ class OTPRequestHandler(BaseHTTPRequestHandler):
                             duration_ms=duration_ms,
                             status="hit",
                             domain=domain,
-                            account=account,
                             service=otp.service,
-                            code=otp.code
                         )
                         payload = json.dumps(otp.to_dict())
                         self.wfile.write(f"event: otp\ndata: {payload}\n\n".encode("utf-8"))
@@ -457,7 +451,6 @@ class OTPRequestHandler(BaseHTTPRequestHandler):
                     duration_ms=(time.perf_counter() - stream_t0) * 1000,
                     status="miss",
                     domain=domain,
-                    account=account,
                 )
 
     def log_message(self, format, *args):

@@ -229,7 +229,7 @@ The local daemon exposes a high-performance REST and SSE API on port `9428`:
 
 ### Temporary login codes
 
-For Mobbin, start the email login in the same tab and keep the address visible or available from the email step. The bridge requires an exact account and a positive request timestamp on both OTP endpoints. It never returns an expired result for this rule. The extension respects the existing auto-submit setting.
+For Mobbin, start the email login in the same tab and keep the address visible or available from the email step. The bridge requires an exact account and a positive request timestamp on both OTP endpoints. It never returns an expired result for this rule. Leave the code field empty for automatic filling. With auto-submit off, the extension fills once and leaves confirmation to you. Reloading the same tab does not fill the same message again.
 
 After updating the daemon and reloading the extension, compare the extension version with `info.version` from `/api/openapi.json`. See the [verification map](docs/verification-map.md#temporary-login-code-regression) for the offline check and rollback.
 
@@ -255,7 +255,7 @@ python3 -m pytest tests/ -v
 - `tests/test_server.py`: 16 tests validating all HTTP/SSE endpoints, error handling, CORS, and keepalive.
 - `tests/test_e2e_flow.py`: 7 tests validating full end-to-end integration and streaming delivery.
 - `tests/test_contracts.py`: 6 tests validating OpenAPI 3.0.3 and JSON Schema compliance.
-- `tests/test_telemetry.py`: 4 tests validating masked metrics and JSONL persistence.
+- `tests/test_telemetry.py`: Checks for safe metric labels, JSONL persistence and error reporting.
 - `tests/test_race_guard.py`: 12 tests validating the first-query time lower bound (`since_time = floor(loginRequestAt/1000)`), stale-code exclusion, bounded auto-resend (cooldown / hard cap / one resend per failure / no-control escalation), pill i18n and popup/type contracts.
 - `scripts/e2e_extension_smoke.py`: one-command **real-browser** smoke E2E — launches Chrome for Testing with `--load-extension=<repo root>`, injects a Cloudflare-Access-style mock login page, clicks "Send login code", and asserts the real `/api/stream` request carries `since_time == floor(loginRequestAt/1000)` plus the `race_guarded` pill. Missing Chromium build → `SKIP` (exit 0), not FAIL. Usage:
   `python3 scripts/e2e_extension_smoke.py [--chrome-bin <path>] [--keep]`.

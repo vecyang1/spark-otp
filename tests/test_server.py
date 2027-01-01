@@ -231,7 +231,7 @@ class TestServer(unittest.TestCase):
             self.assertEqual(err.code, 500)
             body = json.loads(err.read().decode("utf-8"))
             self.assertFalse(body["success"])
-            self.assertIn("Spark CLI timeout", body["error"])
+            self.assertEqual("OTP lookup failed", body["error"])
 
     def test_otp_endpoint_exclude_codes(self):
         """Test that /api/otp respects exclude_codes parameter."""
@@ -425,7 +425,7 @@ class TestServer(unittest.TestCase):
         from spark_otp.telemetry import telemetry
         before_events = list(telemetry.get_metrics()["recent_events"])
         before_misses = sum(
-            1 for e in before_events if e["endpoint"] == "/api/stream" and e["status"] == "miss" and e["domain"] == "wrong.domain.com"
+            1 for e in before_events if e["endpoint"] == "/api/stream" and e["status"] == "miss" and e["domain"] is None
         )
         url = f"http://127.0.0.1:{self.port}/api/stream?domain=wrong.domain.com"
         req = urllib.request.urlopen(url, timeout=3)
@@ -437,7 +437,7 @@ class TestServer(unittest.TestCase):
         for _ in range(30):
             after_events = list(telemetry.get_metrics()["recent_events"])
             after_misses = sum(
-                1 for e in after_events if e["endpoint"] == "/api/stream" and e["status"] == "miss" and e["domain"] == "wrong.domain.com"
+                1 for e in after_events if e["endpoint"] == "/api/stream" and e["status"] == "miss" and e["domain"] is None
             )
             if after_misses > before_misses:
                 found = True

@@ -75,7 +75,7 @@
       allMailboxes: "All Mailboxes",
       refresh: "Refresh",
       codeFound: "Code retrieved: ",
-      autoFilled: "Auto-filled & submitted",
+      autoFilled: "Code filled",
       remainingMin: " · {n}m left",
       copied: "Copied!",
       codeFailedTitle: "Verification code <span class=\"spark-otp-code-highlight\">{code}</span> rejected, waiting for new email...",
@@ -106,7 +106,7 @@
       allMailboxes: "全域邮箱",
       refresh: "刷新",
       codeFound: "验证码获取成功: ",
-      autoFilled: "已自动填充并提交",
+      autoFilled: "已填入验证码",
       remainingMin: " · 剩余 {n} 分钟",
       copied: "已复制!",
       codeFailedTitle: "验证码 <span class=\"spark-otp-code-highlight\">{code}</span> 校验失败，等待新邮件...",
@@ -486,7 +486,12 @@
       const raw = getStorageItem(`spark_otp_auth_${d}`);
       if (raw) {
         const parsed = JSON.parse(raw);
+        const volatile = getAuthState.privateState?.get(d) || {};
+        parsed.lastSubmittedCode = volatile.lastSubmittedCode;
+        parsed.failedCodes = volatile.failedCodes;
+        parsed.submissionCounts = volatile.submissionCounts;
         return {
+          filledIds: Array.isArray(parsed.filledIds) ? parsed.filledIds : [],
           lastSubmittedCode: parsed.lastSubmittedCode || null,
           lastSubmittedMsgId: parsed.lastSubmittedMsgId || null,
           lastSubmittedAt: parsed.lastSubmittedAt || 0,
@@ -536,7 +541,11 @@
     }
     const d = domain || detectTargetDomain();
     try {
-      setStorageItem(`spark_otp_auth_${d}`, JSON.stringify(state || {}));
+      // Only message IDs and timing survive a reload. Never serialize code-keyed maps.
+      const { lastSubmittedCode, failedCodes, submissionCounts, ...receipt } = state || {};
+      if (!getAuthState.privateState) getAuthState.privateState = new Map();
+      getAuthState.privateState.set(d, { lastSubmittedCode, failedCodes, submissionCounts });
+      setStorageItem(`spark_otp_auth_${d}`, JSON.stringify(receipt));
     } catch (e) {}
   }
 
@@ -1065,15 +1074,7 @@
       } catch (e) {}
     }
     if (document.__sparkOtpLoginCaptureInstalled === true) return true;
-    if (document.__sparkOtpLoginCaptureInstalled === undefined) {
-      try {
-        Object.defineProperty(document, "__sparkOtpLoginCaptureInstalled", { value: false, configurable: true });
-      } catch (e) {
-        document.__sparkOtpLoginCaptureInstalled = false;
-      }
-    }
-    if (document.__sparkOtpLoginCaptureInstalled === true) return true;
-    document.__sparkOtpLoginCaptureInstalled = true;
+    Object.defineProperty(document, "__sparkOtpLoginCaptureInstalled", { value: true, configurable: true });
     const resolveDomain = () => domain || detectTargetDomain();
     const notifyCaptured = (d, source) => {
       try {
@@ -1142,6 +1143,10 @@
           notifyCaptured(d, "button_click");
           return;
         }
+        // A confirmation button can share a screen with the address input.
+        const form = btn.closest && btn.closest("form");
+        if (typeof findOtpInputs === "function" &&
+            findOtpInputs().some(el => !form || form.contains(el))) return;
         const passwordlessEmail = findVisibleFilledEmailForPasswordlessAction(btn);
         if (passwordlessEmail) {
           rememberEmailValue(d, passwordlessEmail);
@@ -1422,7 +1427,8 @@
 
   function isInteractiveElement(el) {
     if (!el || el.disabled || el.readOnly) return false;
-    if (el.type === "hidden") return false;
+    if (el.type === "hidden" || el.isConnected === false || el.inert) return false;
+    if (el.matches && el.matches(":disabled")) return false;
     if (typeof el.getAttribute === "function") {
       if (el.getAttribute("aria-readonly") === "true" || el.getAttribute("aria-hidden") === "true" || el.getAttribute("aria-disabled") === "true") {
         return false;
@@ -1431,15 +1437,16 @@
     const style = typeof window !== "undefined" && window.getComputedStyle ? window.getComputedStyle(el) : { display: "block", visibility: "visible", opacity: "1" };
     if (style.display === "none" || style.visibility === "hidden") return false;
     if (el.getClientRects && !el.getClientRects().length) return false;
-    // Exception for shadcn/input-otp overlay input
-    if (typeof el.getAttribute === "function" && el.getAttribute("data-input-otp") === "true") return true;
-    const auto = typeof el.getAttribute === "function" ? (el.getAttribute("autocomplete") || "") : (el.autocomplete || "");
-    if (parseFloat(style.opacity) === 0 && !auto.includes("one-time-code")) {
-      return false;
-    }
+    // Transparent inputs are legitimate only for a rendered input-otp overlay.
+    const overlay = el.getAttribute && el.getAttribute("data-input-otp") === "true" &&
+      el.closest && el.closest("[data-input-otp-container]");
+    if (overlay && (!overlay.getClientRects().length ||
+        (overlay.checkVisibility && !overlay.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })))) return false;
+    if (!overlay && parseFloat(style.opacity) === 0) return false;
+    if (el.checkVisibility && !el.checkVisibility({ checkOpacity: !overlay, checkVisibilityCSS: true })) return false;
     if (typeof el.getBoundingClientRect === "function") {
       const rect = el.getBoundingClientRect();
-      if (rect && rect.width === 0 && rect.height === 0) {
+      if (rect && (rect.width === 0 || rect.height === 0)) {
         return false;
       }
     }
@@ -2107,18 +2114,19 @@
       return false;
     }
 
+    // Union evidence by element identity. Selector order must not break ties.
+    const targets = new Set();
+    const collect = nodes => nodes.forEach(node => {
+      if (!node.tagName || node.tagName === "INPUT" || node.isContentEditable) targets.add(node);
+    });
+    const segments = [];
     // 1. Standard autocomplete="one-time-code"
     const standard = Array.from(document.querySelectorAll('input[autocomplete="one-time-code"]'))
       .filter(isInteractiveElement)
       .filter(el => !isDisqualifiedInput(el));
-    if (standard.length === 1) return standard;
-    if (standard.length > 1) {
-      return standard.length >= 4 && standard.length <= 8 ? sortInputsByVisualOrder(standard) : [];
-    }
-
-    // 2. React / modern OTP library wrappers (shadcn/ui input-otp, react-otp-input)
-    const reactOtp = document.querySelector('input[data-input-otp="true"]');
-    if (reactOtp && !reactOtp.disabled && isInteractiveElement(reactOtp) && !isDisqualifiedInput(reactOtp)) return [reactOtp];
+    collect(standard);
+    collect(Array.from(document.querySelectorAll('input[data-input-otp="true"]'))
+      .filter(isInteractiveElement).filter(el => !isDisqualifiedInput(el)));
 
     // 3. Multi-box segmented inputs (4, 6, 8 inputs with maxlength="1")
     const singleChar = Array.from(document.querySelectorAll(
@@ -2126,7 +2134,10 @@
     )).filter(isInteractiveElement).filter(el => !isDisqualifiedInput(el));
 
     if (singleChar.length >= 4 && singleChar.length <= 8) {
-      return sortInputsByVisualOrder(singleChar);
+      collect(singleChar);
+      if (singleChar.every(el => el.parentElement === singleChar[0].parentElement)) {
+        segments.push(singleChar);
+      }
     }
 
     // 4. Targeted OTP Attribute / Name / ID / Placeholder matching
@@ -2287,8 +2298,7 @@
           }
           return true;
         });
-      if (matches.length === 1) return [matches[0]];
-      if (matches.length >= 4 && matches.length <= 8) return sortInputsByVisualOrder(matches);
+      collect(matches);
     }
 
     // Context-sensitive generic selectors: only match if element has verification affinity
@@ -2305,8 +2315,7 @@
         .filter(isInteractiveElement)
         .filter(el => !isDisqualifiedInput(el))
         .filter(hasVerificationAffinity);
-      if (matches.length === 1) return [matches[0]];
-      if (matches.length >= 4 && matches.length <= 8) return sortInputsByVisualOrder(matches);
+      collect(matches);
     }
 
     // 5. Label-based matching (handles WHMCS, SiteGround & custom forms where input has generic name/id but label has OTP text)
@@ -2322,13 +2331,13 @@
         if (forId) {
           const targetInput = document.getElementById(forId);
           if (targetInput && isInteractiveElement(targetInput) && !isDisqualifiedInput(targetInput)) {
-            return [targetInput];
+            targets.add(targetInput); continue;
           }
         }
         // 5b. Nested input inside label element
         const nested = lbl.querySelector && lbl.querySelector('input[type="text"], input[type="tel"], input[type="number"], input[type="password"], input:not([type])');
         if (nested && isInteractiveElement(nested) && !isDisqualifiedInput(nested)) {
-          return [nested];
+          targets.add(nested); continue;
         }
         // 5c. Form-group / control-group / field-label wrapper (standard in WHMCS / SiteGround / Bootstrap / Tailwind)
         const container = lbl.closest ? lbl.closest('.control-group, .form-group, .field, .form-item, .form-row, .input-group, .sg-field-label, [data-e2e*="field-label" i], [class*="field-label" i], fieldset, tr') : null;
@@ -2338,16 +2347,14 @@
             const groupInputs = Array.from(container.querySelectorAll(inputSel))
               .filter(isInteractiveElement)
               .filter(el => !isDisqualifiedInput(el));
-            if (groupInputs.length >= 4 && groupInputs.length <= 8) {
-              return sortInputsByVisualOrder(groupInputs);
-            }
-            if (groupInputs.length === 1) {
-              return [groupInputs[0]];
+            if (groupInputs.length) {
+              collect(groupInputs);
+              continue;
             }
           }
           const groupInput = container.querySelector && container.querySelector(inputSel);
           if (groupInput && isInteractiveElement(groupInput) && !isDisqualifiedInput(groupInput)) {
-            return [groupInput];
+            targets.add(groupInput); continue;
           }
         }
         // 5d. Immediate Sibling input (within 2 hops)
@@ -2355,23 +2362,21 @@
         let hops = 0;
         while (nextEl && hops < 2) {
           if (nextEl.tagName === "INPUT" && isInteractiveElement(nextEl) && !isDisqualifiedInput(nextEl)) {
-            return [nextEl];
+            targets.add(nextEl); break;
           }
           const inputSel = 'input[type="text"], input[type="tel"], input[type="number"], input[type="password"], input:not([type])';
           if (typeof nextEl.querySelectorAll === "function") {
             const nextInputs = Array.from(nextEl.querySelectorAll(inputSel))
               .filter(isInteractiveElement)
               .filter(el => !isDisqualifiedInput(el));
-            if (nextInputs.length >= 4 && nextInputs.length <= 8) {
-              return sortInputsByVisualOrder(nextInputs);
-            }
-            if (nextInputs.length === 1) {
-              return [nextInputs[0]];
+            if (nextInputs.length) {
+              collect(nextInputs);
+              break;
             }
           }
           const nextInput = nextEl.querySelector && nextEl.querySelector(inputSel);
           if (nextInput && isInteractiveElement(nextInput) && !isDisqualifiedInput(nextInput)) {
-            return [nextInput];
+            targets.add(nextInput); break;
           }
           nextEl = nextEl.nextElementSibling;
           hops++;
@@ -2412,17 +2417,17 @@
         const inp = inputs[0];
         const maxLen = parseInt(typeof inp.getAttribute === "function" ? inp.getAttribute("maxlength") : inp.maxLength, 10);
         if ((hasVerificationAffinity(inp) || maxLen === 4 || maxLen === 6 || maxLen === 8) && (isNaN(maxLen) || maxLen <= 12)) {
-          return [inp];
+          targets.add(inp);
         }
       }
-      if (inputs.length >= 4 && inputs.length <= 8) return sortInputsByVisualOrder(inputs);
+      if (inputs.length >= 4 && inputs.length <= 8) collect(inputs);
     }
 
     // 6b. Guarded Segmented-Group Detector (handles 4-8 sibling OTP boxes without maxlength="1" or
     // autocomplete="one-time-code", e.g. Fiverr React dW maxlength="6,6,6,6,6,1" or plain underline numeric boxes)
-    const segCandidateInputs = Array.from(document.querySelectorAll(
+    const segCandidateInputs = Array.from(new Set([...targets, ...document.querySelectorAll(
       'input[type="text"], input[type="tel"], input[type="number"], input[type="password"], input:not([type])'
-    )).filter(isInteractiveElement).filter(el => !isDisqualifiedInput(el));
+    )])).filter(isInteractiveElement).filter(el => !isDisqualifiedInput(el));
 
     if (segCandidateInputs.length >= 4) {
       const rowGroups = new Map();
@@ -2492,10 +2497,13 @@
           if (tag === "BODY" || tag === "MAIN" || tag === "FORM") break;
           ctxEl = ctxEl.parentElement;
         }
-        const hasStrongContext = verificationContainerHeadingRegex.test(ctxText)
+        const indexedOtp = group.every((el, i) =>
+          el.getAttribute && el.getAttribute("data-testid") === "otp-input-" + i);
+        const hasStrongContext = indexedOtp || verificationContainerHeadingRegex.test(ctxText)
           || (isMfaOrOtpUrl && /(?:code|verify|verification|otp|pin|passcode|resend|验证码)/i.test(ctxText));
         if (hasStrongContext) {
-          return sortInputsByVisualOrder(group);
+          collect(group);
+          segments.push(group);
         }
       }
     }
@@ -2504,9 +2512,10 @@
     const editables = Array.from(document.querySelectorAll(
       '[contenteditable="true"][id*="otp" i], [contenteditable="true"][class*="otp" i], [contenteditable="true"][data-testid*="otp" i]'
     )).filter(el => el.offsetParent !== null && isInteractiveElement(el) && !isDisqualifiedInput(el));
-    if (editables.length > 0) return [editables[0]];
-
-    return [];
+    collect(editables);
+    if (targets.size === 1) return Array.from(targets);
+    const row = segments.find(group => group.length === targets.size && group.every(el => targets.has(el)));
+    return row ? sortInputsByVisualOrder(row) : [];
   }
 
   // Sniff recipient email address mentioned on page (e.g. "sent a 6-digit verification code to alex.turner@example.com")
@@ -2840,6 +2849,7 @@
 
   function setInputValue(input, value, options) {
     input.focus();
+    if (input.value || !isInteractiveElement(input)) return false;
 
     // Native prototype setter bypass for React/controlled inputs
     const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set ||
@@ -2888,6 +2898,7 @@
 
   function setInputValueWithReactSupport(input, value, options) {
     input.focus();
+    if (input.value || !isInteractiveElement(input)) return false;
 
     // Native prototype setter bypass for React/controlled inputs
     const nativeSetter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")?.set ||
@@ -2967,7 +2978,7 @@
     return verifyWords.some(w => txt.includes(w));
   }
 
-  function triggerSubmit(targetElement, shouldSubmit) {
+  function triggerSubmit(targetElement, shouldSubmit, stillValid) {
     if (!shouldSubmit) return;
 
     const checkVerifyBtn = (typeof isVerifyButton === "function") ? isVerifyButton : function(b) {
@@ -3004,6 +3015,7 @@
     };
 
     setTimeout(() => {
+      if (stillValid && !stillValid()) return;
       const isEnabledBtn = (b) => b && !b.disabled && !(typeof b.getAttribute === "function" && b.getAttribute("aria-disabled") === "true");
       // 1. Look for enclosing form (including external buttons linked via HTML5 form="form-id" in CardFooter)
       const form = targetElement.closest("form") || document.getElementById("totp-form");
@@ -3048,8 +3060,9 @@
     }, 300);
   }
 
-  function fillAndSubmit(code, submit = true, messageId = null, receivedAtMs = 0) {
+  function fillAndSubmit(code, submit = true, messageId = null, receivedAtMs = 0, stillBound = null) {
     const cleanCode = String(code).trim();
+    if (!cleanCode) return false;
     const upperCode = cleanCode.toUpperCase();
     const domain = detectTargetDomain();
     const recMs = Number(receivedAtMs) || 0;
@@ -3065,28 +3078,47 @@
     if (!inputs || inputs.length === 0) return false;
     if (inputs.length > 1 && inputs.length !== cleanCode.length) return false;
     if (inputs.length === 1 && inputs[0].maxLength > 0 && inputs[0].maxLength < cleanCode.length) return false;
-    if (shouldActuallySubmit) {
-      recordCodeSubmitted(cleanCode, messageId, domain);
-    }
+    const read = el => String((el.isContentEditable ? el.textContent : el.value) || "");
+    if (inputs.some(el => read(el) !== "")) return false;
+    const id = messageId == null ? "" : String(messageId);
+    if (id && (state.filledIds || []).includes(id)) return false;
+    if (!fillAndSubmit.attempts) fillAndSubmit.attempts = new WeakMap();
+    if (id && fillAndSubmit.attempts.get(inputs[0]) === id) return false;
+    if (id) fillAndSubmit.attempts.set(inputs[0], id);
+    const matches = () => inputs.every((el, i) => isInteractiveElement(el) &&
+      read(el) === (inputs.length === 1 ? cleanCode : cleanCode[i]));
+    const finish = () => {
+      if (!matches() || (stillBound && !stillBound())) return false;
+      if (id) {
+        state.filledIds = [...(state.filledIds || []), id].slice(-32);
+        saveAuthState(state, domain);
+      }
+      const submitEnabled = shouldActuallySubmit && (typeof autoSubmit === "undefined" || autoSubmit);
+      if (submitEnabled) recordCodeSubmitted(cleanCode, messageId, domain);
+      triggerSubmit(inputs[inputs.length - 1], submitEnabled, () =>
+        matches() && (!stillBound || stillBound()) &&
+        findOtpInputs().length === inputs.length && (typeof autoSubmit === "undefined" || autoSubmit) &&
+        (typeof isDomainDisabled !== "function" || !isDomainDisabled(domain)));
+      return true;
+    };
 
     // Case 1: contenteditable OTP component
     if (inputs.length === 1 && inputs[0].isContentEditable) {
       const el = inputs[0];
       el.focus();
+      if (read(el) || !isInteractiveElement(el)) return false;
       el.textContent = cleanCode;
       el.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: cleanCode }));
       el.dispatchEvent(new Event("change", { bubbles: true }));
-      triggerSubmit(el, shouldActuallySubmit);
-      return true;
+      return finish();
     }
 
     // Case 2: Single input (including React input-otp / shadcn, numeric, alphanumeric, or pure-letter codes)
     const setValueFn = (typeof setInputValueWithReactSupport === "function") ? setInputValueWithReactSupport : setInputValue;
     if (inputs.length === 1) {
       const input = inputs[0];
-      setValueFn(input, cleanCode);
-      triggerSubmit(input, shouldActuallySubmit);
-      return true;
+      try { if (setValueFn(input, cleanCode) === false) return false; } catch (_) { return false; }
+      return finish();
     }
 
     // Case 3: Segmented multi-box inputs (4, 6, 8 numeric/alpha/alphanumeric boxes)
@@ -3136,8 +3168,7 @@
         }
       }
 
-      triggerSubmit(inputs[inputs.length - 1], shouldActuallySubmit);
-      return true;
+      return finish();
     }
 
     return false;
@@ -3343,6 +3374,25 @@
       race_guard: getRaceGuardReport(domain),
       candidates: candidateDiagnostics
     };
+  }
+
+  function candidateStillBound(domain, account) {
+    const fallback = typeof selectedAccount === "string" ? selectedAccount : "";
+    return domain === detectTargetDomain() && !isDomainDisabled(domain) &&
+      getStorageItem("spark_otp_dismissed_" + domain) !== "1" &&
+      account === (resolveDetectedPageEmail(domain) || fallback);
+  }
+
+  function acceptCandidate(otp, domain, account, receivedMs, submit) {
+    if (!candidateStillBound(domain, account) || otp.is_expired || !otp.code ||
+        (otp.expires_at && Date.parse(otp.expires_at) <= Date.now())) return false;
+    if (!fillAndSubmit(otp.code, submit, otp.message_id, receivedMs,
+        () => candidateStillBound(domain, account))) return false;
+    activeCode = otp.code;
+    recordRaceCandidate(domain, {
+      code: otp.code, message_id: otp.message_id, received_at_ms: receivedMs, verdict: "accepted"
+    });
+    return true;
   }
 
   // === END CORE DOM DETECTION ENGINE (SSOT) ===
@@ -3647,12 +3697,13 @@
       }
     }
 
-    function onOtpSuccess(code, timeRemaining, messageId, receivedMs = 0) {
-      if (!fillAndSubmit(code, true, messageId, receivedMs)) {
+    function onOtpSuccess(otp, account, receivedMs) {
+      if (activeTeardown !== teardown) return;
+      if (!acceptCandidate(otp, domain, account, receivedMs, true)) {
         startPollingFallback();
         return;
       }
-      activeCode = code;
+      const timeRemaining = otp.time_remaining_seconds;
       if (timer) clearInterval(timer);
       if (poll) clearInterval(poll);
       if (eventSource) {
@@ -3762,13 +3813,7 @@
               }
               return;
             }
-            recordRaceCandidate(domain, {
-              code: data.otp.code,
-              message_id: data.otp.message_id,
-              received_at_ms: receivedMs,
-              verdict: "accepted"
-            });
-            onOtpSuccess(data.otp.code, data.otp.time_remaining_seconds, data.otp.message_id, receivedMs);
+            onOtpSuccess(data.otp, effAcc, receivedMs);
             return;
           }
         }
@@ -3816,15 +3861,7 @@
                 if (rec.verdict !== "excluded_stale") renderFailedState(data.otp.code);
                 return;
               }
-              recordRaceCandidate(domain, {
-                code: data.otp.code,
-                message_id: data.otp.message_id,
-                received_at_ms: receivedMs,
-                verdict: "accepted"
-              });
-              if (data.otp.code !== activeCode) {
-                onOtpSuccess(data.otp.code, data.otp.time_remaining_seconds, data.otp.message_id, receivedMs);
-              }
+              onOtpSuccess(data.otp, effAcc, receivedMs);
             }
           }
         } catch (e) {
@@ -3836,7 +3873,8 @@
 
     // Try realtime SSE first
     try {
-      const query = buildApiQuery(domain, detectedEmail, { strictAccount: Boolean(detectedEmail), allowExpired: false });
+      const streamAccount = detectedEmail;
+      const query = buildApiQuery(domain, streamAccount, { strictAccount: Boolean(detectedEmail), allowExpired: false });
       eventSource = new EventSource(`http://127.0.0.1:${DEFAULT_PORT}/api/stream?${query}`);
       eventSource.addEventListener("otp", (e) => {
         try {
@@ -3858,15 +3896,7 @@
               if (rec.verdict !== "excluded_stale") renderFailedState(data.code);
               return;
             }
-            recordRaceCandidate(domain, {
-              code: data.code,
-              message_id: data.message_id,
-              received_at_ms: receivedMs,
-              verdict: "accepted"
-            });
-            if (data.code !== activeCode) {
-              onOtpSuccess(data.code, data.time_remaining_seconds, data.message_id, receivedMs);
-            }
+            onOtpSuccess(data, streamAccount, receivedMs);
           }
         } catch (err) {}
       });
@@ -3942,7 +3972,7 @@
         childList: true,
         subtree: true,
         attributes: true,
-        attributeFilter: ["style", "class", "hidden", "aria-hidden"]
+        attributeFilter: ["style", "class", "hidden", "aria-hidden", "inert", "disabled", "readonly", "aria-disabled", "aria-readonly"]
       });
     }
   }

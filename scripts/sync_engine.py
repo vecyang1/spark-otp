@@ -26,8 +26,14 @@ def extract_ssot_block(content: str) -> str:
     end_idx = content.find(END_MARKER, start_idx)
     if end_idx == -1:
         raise ValueError(f"End marker '{END_MARKER}' not found in source")
-    
-    return content[start_idx:end_idx + len(END_MARKER)]
+
+    block = content[start_idx:end_idx + len(END_MARKER)]
+    if content.count(START_MARKER) != 1 or content.count(END_MARKER) != 1:
+        raise ValueError("Expected exactly one shared engine")
+    declaration = "function acceptCandidate("
+    if block.count(declaration) != 1 or content.count(declaration) != 1:
+        raise ValueError("Candidate acceptance must be defined once inside the shared engine")
+    return block
 
 def sync(check_only: bool = False) -> bool:
     if not CONTENT_JS.exists():

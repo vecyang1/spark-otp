@@ -100,6 +100,18 @@ def parse_accounts_output(raw_output: str) -> List[str]:
                 accounts.append(acc)
     return accounts
 
+
+def _exact_mailbox(raw: Optional[str], normalized: Optional[str]) -> bool:
+    """Strict lookups must not turn a partial or malformed query into an account."""
+    if not isinstance(raw, str) or not normalized or raw.strip().lower() != normalized.lower():
+        return False
+    return bool(re.fullmatch(
+        r"[a-z0-9_%+-]+(?:\.[a-z0-9_%+-]+)*@"
+        r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}",
+        normalized, re.ASCII | re.IGNORECASE,
+    ))
+
+
 class SparkClient:
     def __init__(
         self,
@@ -1229,6 +1241,7 @@ class SparkClient:
         page_size = getattr(config, "email_page_size", 35)
         current_time = now or kwargs.get("current_time") or datetime.now()
         hint = brand_hint or kwargs.get("hint")
+        raw_account = account
         account = sanitize_account_email(account)
         if domain and ("://" in domain or "?" in domain):
             resolved_domain, inferred_hint = resolve_target_domain(domain)
@@ -1237,7 +1250,7 @@ class SparkClient:
                 hint = f"{hint} | {inferred_hint}".strip(" |") if hint else inferred_hint
 
         if strict_subject_rule(domain, config.rules):
-            if (not account or "@" not in account or "*" in account
+            if (not _exact_mailbox(raw_account, account)
                     or since_time is None or not math.isfinite(since_time) or since_time <= 0):
                 return None
             strict_account = True
@@ -1460,9 +1473,9 @@ process.stdout.write(JSON.stringify(res));
             )
             if res.returncode == 0 and res.stdout.strip():
                 return json.loads(res.stdout.strip())
-            return {"error": res.stderr.strip() or "Failed to evaluate DOM sample"}
-        except Exception as e:
-            return {"error": str(e)}
+        except Exception:
+            pass
+        return {"error": "Failed to evaluate DOM sample"}
 
     def diagnose(
         self,
@@ -1482,6 +1495,7 @@ process.stdout.write(JSON.stringify(res));
         Also evaluates DOM input/context samples against the SSOT DOM detection engine when provided.
         """
         current_time = now or datetime.now()
+        raw_account = account
         account = sanitize_account_email(account)
         clean_target = (target or "").strip()
         if clean_target:
@@ -1491,6 +1505,25 @@ process.stdout.write(JSON.stringify(res));
         else:
             domain = None
         strict_site = strict_subject_rule(domain, config.rules)
+        # Other providers may use masked hints or glue a label to the address.
+        # Validate their normalized shape without using the placeholder for lookups.
+        if strict_site:
+            valid_account = _exact_mailbox(raw_account, account)
+        elif raw_account is not None:
+            shape = (account or "").replace("*", "x")
+            valid_account = str(raw_account).count("@") == 1 and _exact_mailbox(shape, shape)
+        else:
+            valid_account = True
+        if not valid_account:
+            return {
+                "query": {"target": domain, "domain": domain, "account": None,
+                          "strict_account": True, "allow_expired": False, "since_time": since_time},
+                "environment": {}, "dom_sample_diagnosis": None, "since_time": since_time,
+                "excluded_by_since_time_count": 0, "excluded_by_since_time_reason": None,
+                "candidates": [], "candidates_count": 0, "resolved_otp": None,
+                "verdict": "INVALID_ACCOUNT: A full address is required.",
+                "recommendation": "Use the address from the current login step.",
+            }
         if strict_site:
             strict_account = True
             allow_expired = False
@@ -1522,7 +1555,7 @@ process.stdout.write(JSON.stringify(res));
 
         db_path = self._find_sqlite_db()
         cache_path = self._find_cache_sqlite_db()
-        accounts = self.get_accounts(include_apple_mail=True)
+        accounts = [] if strict_site else self.get_accounts(include_apple_mail=True)
 
         candidates: List[Dict[str, Any]] = []
 
@@ -1816,7 +1849,7 @@ process.stdout.write(JSON.stringify(res));
 
         return {
             "query": {
-                "target": clean_target,
+                "target": domain or "",
                 "domain": domain,
                 "account": account,
                 "strict_account": strict_account,

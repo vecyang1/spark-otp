@@ -15,7 +15,15 @@ from typing import Optional, Dict, Any, List
 from pathlib import Path
 
 from .config import config
-from .extractor import strict_subject_rule
+
+_LOOKUP_ERROR = "OTP lookup failed"
+
+
+def _safe_error_event(event, hint):
+    """Do not forward SDK-enriched context, breadcrumbs, URLs or exception data."""
+    if event.get("message") == _LOOKUP_ERROR:
+        return {"level": "error", "message": _LOOKUP_ERROR}
+    return None
 
 def mask_secret_code(code: Optional[str]) -> Optional[str]:
     """Mask sensitive OTP code for privacy in logs and telemetry (e.g. '871330' -> '87***0')."""
@@ -88,7 +96,9 @@ class TelemetryManager:
             import sentry_sdk
             sentry_sdk.init(
                 dsn=self.sentry_dsn,
-                traces_sample_rate=1.0,
+                traces_sample_rate=0.0,
+                default_integrations=False,
+                before_send=_safe_error_event,
                 send_default_pii=False  # Keep PII / secrets strictly off
             )
             self.sentry_initialized = True
@@ -109,21 +119,18 @@ class TelemetryManager:
         code: Optional[str] = None,
         error: Optional[str] = None,
     ) -> TelemetryEvent:
-        """Record an execution event with timing, status, and masked secret."""
-        strict = strict_subject_rule(domain, config.rules)
-        if strict:
-            domain = strict.associated_domains[0]
-            account = code = error = None
+        """Project onto bounded, public labels before any sink sees the event."""
+        endpoints = {"/api/otp", "/api/stream", "/api/accounts", "/api/diagnose", "/api/health"}
+        domains = {site for rule in config.rules for site in rule.associated_domains or ()}
+        services = {rule.name for rule in config.rules} | {"universal_otp"}
+        status = status if status in ("hit", "miss", "error") else "error"
         event = TelemetryEvent(
             timestamp=datetime.now().isoformat(),
-            endpoint=endpoint,
+            endpoint=endpoint if endpoint in endpoints else "unknown",
             duration_ms=round(duration_ms, 2),
             status=status,
-            domain=domain,
-            account=account,
-            service=service,
-            code_masked=mask_secret_code(code),
-            error=error
+            domain=domain if domain in domains else None,
+            service=service if service in services else None,
         )
 
         if not self.enabled:
@@ -134,6 +141,13 @@ class TelemetryManager:
 
         # Asynchronously append to disk
         self._append_to_disk(event)
+
+        if self.sentry_initialized and event.status == "error":
+            try:
+                import sentry_sdk
+                sentry_sdk.capture_message(_LOOKUP_ERROR, level="error")
+            except Exception:
+                pass
 
         # Notify Uptime Kuma if configured
         if self.uptime_kuma_push_url and endpoint == "/api/otp":
@@ -231,7 +245,6 @@ class TelemetryManager:
             "otp_avg_latency_ms": otp_avg_latency_ms,
             "kuma_configured": bool(self.uptime_kuma_push_url),
             "sentry_configured": self.sentry_initialized,
-            "log_file": str(self.log_file_path),
             "recent_events": [e.to_dict() for e in events[-10:]]
         }
 

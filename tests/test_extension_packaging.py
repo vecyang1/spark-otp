@@ -112,3 +112,16 @@ class TestExtensionPackagingGate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_shared_acceptance_cannot_be_shadowed():
+    import pytest
+    from scripts.sync_engine import extract_ssot_block
+
+    for script in (EXTENSION_DIR / "content.js", REPO_ROOT / "userscript/spark-otp.user.js"):
+        text = script.read_text()
+        assert "function acceptCandidate(" in extract_ssot_block(text)
+        with pytest.raises(ValueError):
+            extract_ssot_block(text + "\nfunction acceptCandidate() {}")
+        with pytest.raises(ValueError):
+            extract_ssot_block(text + extract_ssot_block(text))
